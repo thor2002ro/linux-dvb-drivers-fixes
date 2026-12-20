@@ -12,6 +12,10 @@
 static int rtl28xxu_disable_rc;
 module_param_named(disable_rc, rtl28xxu_disable_rc, int, 0644);
 MODULE_PARM_DESC(disable_rc, "disable RTL2832U remote controller");
+static bool cxd2837er_gpio_reset = true;
+module_param(cxd2837er_gpio_reset, bool, 0444);
+MODULE_PARM_DESC(cxd2837er_gpio_reset,
+		 "Allow CXD2837ER GPIO0 verification, restoration and reset (default on)");
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
 
 static int rtl28xxu_ctrl_msg(struct dvb_usb_device *d, struct rtl28xxu_req *req)
@@ -380,6 +384,67 @@ err:
 	return ret;
 }
 
+static int rtl2832u_set_gpio0(struct dvb_usb_device *d, bool high)
+{
+	int ret;
+
+	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, high, 0x01);
+	if (ret)
+		return ret;
+	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0, 0x01);
+	if (ret)
+		return ret;
+	return rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 1, 0x01);
+}
+
+static int rtl2832u_read_gpio0(struct dvb_usb_device *d, u8 *val,
+				  u8 *dir, u8 *en)
+{
+	int ret;
+
+	ret = rtl28xxu_rd_reg(d, SYS_GPIO_OUT_VAL, val);
+	if (ret)
+		return ret;
+	ret = rtl28xxu_rd_reg(d, SYS_GPIO_DIR, dir);
+	if (ret)
+		return ret;
+	return rtl28xxu_rd_reg(d, SYS_GPIO_OUT_EN, en);
+}
+
+static int rtl2832u_restore_gpio0(struct dvb_usb_device *d)
+{
+	u8 val, dir, en;
+	int ret;
+
+	ret = rtl2832u_set_gpio0(d, true);
+	if (!ret) {
+		msleep(10);
+		ret = rtl2832u_read_gpio0(d, &val, &dir, &en);
+		if (!ret && (!(val & 1) || (dir & 1) || !(en & 1)))
+			ret = -EIO;
+	}
+	return ret;
+}
+
+static int rtl2832u_reset_slave_demod(struct dvb_usb_device *d)
+{
+	int ret, restore;
+
+	/* Keep GPIO0 actively driven through the entire high-low-high pulse. */
+	ret = rtl2832u_set_gpio0(d, true);
+	if (!ret) {
+		msleep(10);
+		ret = rtl2832u_set_gpio0(d, false);
+		msleep(10);
+	}
+	restore = rtl2832u_set_gpio0(d, true);
+	if (restore)
+		restore = rtl2832u_restore_gpio0(d);
+	else
+		msleep(10);
+	return ret ? ret : restore;
+}
+
 static int rtl2832u_read_config(struct dvb_usb_device *d)
 {
 	struct rtl28xxu_dev *dev = d_to_priv(d);
@@ -402,8 +467,8 @@ static int rtl2832u_read_config(struct dvb_usb_device *d)
 	struct rtl28xxu_req req_tda18272 = {0x00c0, CMD_I2C_RD, 2, buf};
 	struct rtl28xxu_req req_r820t = {0x0034, CMD_I2C_RD, 1, buf};
 	struct rtl28xxu_req req_r828d = {0x0074, CMD_I2C_RD, 1, buf};
-	struct rtl28xxu_req req_mn88472 = {0xff38, CMD_I2C_RD, 1, buf};
-	struct rtl28xxu_req req_mn88473 = {0xff38, CMD_I2C_RD, 1, buf};
+	struct rtl28xxu_req req_mn_id = {0xff38, CMD_I2C_RD, 1, buf};
+	struct rtl28xxu_req req_cxd_bank = {0x00d8, CMD_I2C_WR, 1, "\x00"};
 	struct rtl28xxu_req req_cxd2837er = {0xfdd8, CMD_I2C_RD, 1, buf};
 	struct rtl28xxu_req req_si2157 = {0x00c0, CMD_I2C_RD, 1, buf};
 	struct rtl28xxu_req req_si2168 = {0x00c8, CMD_I2C_RD, 1, buf};
@@ -561,53 +626,53 @@ tuner_found:
 
 	/* probe slave demod */
 	if (dev->tuner == TUNER_RTL2832_R828D) {
-		/* power off slave demod on GPIO0 to reset CXD2837ER */
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x00, 0x01);
-		if (ret)
-			goto err;
+		int i;
 
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x00, 0x01);
-		if (ret)
-			goto err;
-
-		msleep(50);
-
-		/* power on slave demod on GPIO0 */
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x01, 0x01);
-		if (ret)
-			goto err;
-
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0x00, 0x01);
-		if (ret)
-			goto err;
-
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 0x01, 0x01);
-		if (ret)
-			goto err;
-
-		/* slave demod needs some time to wake up */
-		msleep(20);
-
-		/* check slave answers */
-		ret = rtl28xxu_ctrl_msg(d, &req_mn88472);
-		if (ret == 0 && buf[0] == 0x02) {
-			dev_dbg(&d->intf->dev, "MN88472 found\n");
-			dev->slave_demod = SLAVE_DEMOD_MN88472;
-			goto demod_found;
+		ret = rtl2832u_reset_slave_demod(d);
+		if (ret) {
+			dev_warn_ratelimited(&d->intf->dev,
+				"slave demodulator GPIO0 reset failed: error=%d\n", ret);
+			goto close_gate;
 		}
 
-		ret = rtl28xxu_ctrl_msg(d, &req_mn88473);
-		if (ret == 0 && buf[0] == 0x03) {
-			dev_dbg(&d->intf->dev, "MN88473 found\n");
-			dev->slave_demod = SLAVE_DEMOD_MN88473;
-			goto demod_found;
+		/* Give slower Panasonic parts the previous 20 ms wake window. */
+		for (i = 0; i < 3; i++) {
+			if (i)
+				msleep(5);
+			ret = rtl28xxu_ctrl_msg(d, &req_mn_id);
+			if (ret)
+				continue;
+			if (buf[0] == 0x02) {
+				dev_dbg(&d->intf->dev, "MN88472 found\n");
+				dev->slave_demod = SLAVE_DEMOD_MN88472;
+				goto close_gate;
+			}
+			if (buf[0] == 0x03) {
+				dev_dbg(&d->intf->dev, "MN88473 found\n");
+				dev->slave_demod = SLAVE_DEMOD_MN88473;
+				goto close_gate;
+			}
 		}
 
+		/* A missing Panasonic response does not identify a Sony board. */
+		ret = rtl28xxu_ctrl_msg(d, &req_cxd2837er);
+		if (ret || buf[0] != 0xb1)
+			goto close_gate;
+
+		ret = rtl2832u_reset_slave_demod(d);
+		if (ret) {
+			dev_warn_ratelimited(&d->intf->dev,
+				"CXD2837ER probe reset failed: error=%d\n", ret);
+			goto close_gate;
+		}
+		ret = rtl28xxu_ctrl_msg(d, &req_cxd_bank);
+		if (ret)
+			goto close_gate;
 		ret = rtl28xxu_ctrl_msg(d, &req_cxd2837er);
 		if (ret == 0 && buf[0] == 0xb1) {
 			dev_dbg(&d->intf->dev, "CXD2837ER found\n");
 			dev->slave_demod = SLAVE_DEMOD_CXD2837ER;
-			goto demod_found;
+			goto close_gate;
 		}
 	}
 	if (dev->tuner == TUNER_RTL2832_SI2157) {
@@ -616,11 +681,11 @@ tuner_found:
 		if (ret == 0 && ((buf[0] & 0x80) == 0x80)) {
 			dev_dbg(&d->intf->dev, "Si2168 found\n");
 			dev->slave_demod = SLAVE_DEMOD_SI2168;
-			goto demod_found;
+			goto close_gate;
 		}
 	}
 
-demod_found:
+close_gate:
 	/* close demod I2C gate */
 	ret = rtl28xxu_ctrl_msg(d, &req_gate_close);
 	if (ret < 0)
@@ -908,6 +973,79 @@ static int rtl2832u_frontend_callback(void *adapter_priv, int component,
 	return 0;
 }
 
+static int rtl2832u_cxd_gpio_verify(struct dvb_usb_device *d)
+{
+	u8 val, dir, en;
+	int ret;
+
+	ret = rtl2832u_read_gpio0(d, &val, &dir, &en);
+	if (ret) {
+		dev_warn_ratelimited(&d->intf->dev,
+			"cxd2841er GPIO0 read failed: error=%d\n", ret);
+		return ret;
+	}
+	if ((val & 1) && !(dir & 1) && (en & 1))
+		return 0;
+
+	dev_dbg_ratelimited(&d->intf->dev,
+		"cxd2841er GPIO0 restoring high: val=0x%02x dir=0x%02x en=0x%02x\n",
+		val, dir, en);
+	ret = rtl2832u_restore_gpio0(d);
+	if (ret) {
+		dev_warn_ratelimited(&d->intf->dev,
+			"cxd2841er GPIO0 restore failed: error=%d\n", ret);
+		return CXD2841ER_GPIO_RESTORE_FAILED;
+	}
+	return CXD2841ER_GPIO_RESTORED;
+}
+
+static int rtl2832u_cxd_callback(void *adapter_priv, int component, int cmd, int arg)
+{
+	struct dvb_usb_device *d;
+	struct dvb_usb_adapter *adap;
+	struct rtl28xxu_dev *dev;
+	int ret = -EBUSY;
+
+	if (component != DVB_FRONTEND_COMPONENT_DEMOD ||
+	    (cmd != CXD2841ER_GPIO_RESET && cmd != CXD2841ER_GPIO_VERIFY))
+		return -EOPNOTSUPP;
+
+	d = i2c_get_adapdata(adapter_priv);
+	dev = d->priv;
+	adap = &d->adapter[0];
+	if (!cxd2837er_gpio_reset || dev->chip_id != CHIP_ID_RTL2832U ||
+	    dev->slave_demod != SLAVE_DEMOD_CXD2837ER ||
+	    dev->tuner != TUNER_RTL2832_R828D)
+		return -EOPNOTSUPP;
+
+	/* Never wait behind disconnect, suspend or a feed transition. */
+	if (!device_trylock(&d->udev->dev))
+		return -EBUSY;
+	if (!mutex_trylock(&adap->demux.mutex))
+		goto unlock_device;
+	if (d->udev->state != USB_STATE_CONFIGURED || !d->powered ||
+	    adap->active_fe != 1 || adap->suspend_resume_active ||
+	    test_bit(ADAP_INIT, &adap->state_bits) ||
+	    test_bit(ADAP_SLEEP, &adap->state_bits) ||
+	    test_bit(ADAP_STREAMING, &adap->state_bits) ||
+	    !mutex_trylock(&d->i2c_mutex))
+		goto unlock_demux;
+
+	if (cmd == CXD2841ER_GPIO_VERIFY)
+		ret = rtl2832u_cxd_gpio_verify(d);
+	else
+		ret = rtl2832u_reset_slave_demod(d);
+	/* Reserve -EBUSY for an operation skipped before touching GPIO0. */
+	if (ret == -EBUSY)
+		ret = -EIO;
+	mutex_unlock(&d->i2c_mutex);
+unlock_demux:
+	mutex_unlock(&adap->demux.mutex);
+unlock_device:
+	device_unlock(&d->udev->dev);
+	return ret;
+}
+
 static int rtl2832u_frontend_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap_to_d(adap);
@@ -1035,6 +1173,8 @@ static int rtl2832u_frontend_attach(struct dvb_usb_adapter *adap)
 			if (!adap->fe[1])
 				goto err_slave_demod_failed;
 			adap->fe[1]->id = 1;
+			if (cxd2837er_gpio_reset && dev->tuner == TUNER_RTL2832_R828D)
+				adap->fe[1]->callback = rtl2832u_cxd_callback;
 			dev->i2c_client_slave_demod = NULL;
 		} else {
 			struct si2168_config si2168_config = {};
@@ -2023,7 +2163,7 @@ static struct usb_driver rtl28xxu_usb_driver = {
 
 module_usb_driver(rtl28xxu_usb_driver);
 
-MODULE_VERSION("1.0.1");
+MODULE_VERSION("1.0.7");
 MODULE_DESCRIPTION("Realtek RTL28xxU DVB USB driver");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_AUTHOR("Thomas Mair <thomas.mair86@googlemail.com>");

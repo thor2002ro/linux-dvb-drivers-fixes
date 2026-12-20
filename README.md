@@ -11,7 +11,7 @@ All eleven custom modules expose a version through their module metadata:
 
 | Module | Version |
 | --- | --- |
-| `cxd2841er` | 1.1.15 |
+| `cxd2841er` | 1.1.19 |
 | `r820t` | 1.0.6 |
 | `mn88472` | 1.0.2 |
 | `mn88473` | 1.0.6 |
@@ -21,7 +21,7 @@ All eleven custom modules expose a version through their module metadata:
 | `dvb-usb` | 1.0.5 |
 | `dvb_usb_v2` | 2.0.1 |
 | `dvb-usb-dib0700` | 1.0.3 |
-| `dvb-usb-rtl28xxu` | 1.0.1 |
+| `dvb-usb-rtl28xxu` | 1.0.7 |
 
 `CXD2841ER_VERSION` in `cxd2841er_priv.h` is used by both the module metadata and
 the attachment log. Bump the affected module's version when releasing later
@@ -41,12 +41,12 @@ disk does not replace a copy that is already loaded. A successful attachment
 also logs a line like:
 
 ```text
-cxd2841er v1.1.15: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
+cxd2841er v1.1.19: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 ```
 
 ## Module changes
 
-### `cxd2841er` 1.1.15
+### `cxd2841er` 1.1.19
 
 - Waits 15–20 ms after the Sony software reset, verifies that TS output was
   enabled, and returns failed bank, reset, TS, tuner, gate and IF operations.
@@ -201,13 +201,86 @@ cxd2841er v1.1.15: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Rounds bulk receive buffers upward to complete 512-byte USB packets. This
   prevents a final packet from overflowing the old 39,480-byte allocation.
 
-### `dvb-usb-rtl28xxu` 1.0.1
+### `dvb-usb-rtl28xxu` 1.0.7
 
 - Enables tuner recovery only for the CXD2837ER and R828D pairing.
-  Load this bridge together with `cxd2841er` 1.1.15 to enable it.
+  Load this bridge together with `cxd2841er` 1.1.19 to enable it.
 
 - Treats an incomplete USB control transfer as `-EIO` rather than accepting it
   as a successful register operation.
+
+## RTL28xxU GPIO0 reset and demodulator detection
+
+On RTL2832U adapters with an R828D tuner, the bridge uses the same reset
+sequence for the Panasonic MN88472, MN88473 and Sony CXD2837ER. It actively
+drives GPIO0 high, low and high for 10 ms each, keeping the output enabled.
+If the final high write fails, the bridge tries once more and checks the
+output value, direction and enable bits. An earlier pulse error still fails
+the reset even if GPIO0 returns high.
+
+The bridge resets the secondary demodulator before probing Panasonic. It
+checks both Panasonic IDs on each read and waits 5 ms between attempts.
+The third and final read gives slower devices at least 20 ms after the
+rising edge. A Panasonic match ends detection after a single reset.
+
+If no Panasonic ID matches, the bridge reads Sony register `0xfd` without
+changing banks. Only a response of `0xb1` permits a second reset. The
+bridge then selects Sony bank 0 and checks the ID again before attachment.
+If a reset fails or the secondary demodulator is unidentified, detection
+continues with the primary frontend provided the I²C gate closes successfully.
+
+### CXD2837ER runtime recovery
+
+Only the Sony frontend can request GPIO0 verification or reset after lock
+timeouts. Panasonic firmware loading, initialization and tuning are unchanged.
+The module option below has no effect on initial detection.
+
+GPIO0 recovery is enabled by default. It applies only to the RTL2832U
+bridge with an R828D tuner and a CXD2837ER on frontend 1. The setting
+applies to all matching adapters. To disable it, add this line to
+`/etc/modprobe.d/rtl28xxu.conf` and reboot with the updated modules installed.
+
+```text
+options dvb_usb_rtl28xxu cxd2837er_gpio_reset=0
+```
+
+Check the loaded value with
+`cat /sys/module/dvb_usb_rtl28xxu/parameters/cxd2837er_gpio_reset`.
+It reads `Y` when enabled and `N` when disabled. Remove the option and reboot
+to restore the default.
+
+A transient status read error immediately after a blocking tune queues the
+same single retry as a lock timeout. A late lock clears the failure count
+and cooldown for the tuned channel even when new properties are staged.
+
+The bridge checks GPIO0 after an unsuccessful software recovery, including
+a retry that still reports a communication error during setup or the second
+late-lock read. The check respects the 30-second cooldown and does not
+run during ordinary status polling. It reads output value, direction and
+output enable. Bit 0 should be 1, 0 and 1 respectively.
+A healthy configuration needs no writes and produces no GPIO0 message.
+If an initial read fails, the driver skips restoration. If the bits are
+wrong, the bridge drives GPIO0 high, waits 10 ms and verifies all three
+registers. This preserves the other GPIO pins. After a verified repair,
+the driver checks chip ID `0xb1`, reinitializes the demodulator and tuner
+and retries once. It does not repeat the check on that retry. If a repair
+write or its readback fails, the driver invalidates the demodulator state
+so the next tune must reinitialize it.
+
+After three software recoveries finish unlocked on a previously locked
+channel, the next eligible recovery drives GPIO0 high, low and high for
+10 ms each. The driver checks for Sony chip ID `0xb1` before reinitializing
+the demodulator and tuner and retrying the frequency. A GPIO or chip ID
+failure stops that attempt. Check `dmesg` for `cxd2841er GPIO0 reset`.
+
+A lock or verified restoration clears the failure count. Changes to frequency,
+delivery system, bandwidth, stream ID, symbol rate, modulation, inversion or
+inner FEC also clear the count and the previous channel's lock history.
+The 30-second software recovery cooldown still applies. Reset pulses are limited
+to one per adapter every five minutes, including failed pulses. Active
+feeds, power transitions or a busy bridge skip both verification and reset. Software
+recovery remains available, so applications that keep feeds open may
+never trigger a hardware reset. Runtime GPIO0 behavior is experimental.
 
 ## Sony and R820T debug logs
 
@@ -222,7 +295,8 @@ release is reported even when an earlier operation has already failed.
 Demodulator lock-wait expiry is reported too, without changing the existing
 frontend return value. If a terrestrial or cable tune finishes unlocked,
 the next poll checks for late lock. A transient status read error gets one
-more read after 20 ms. If both reads fail, the driver returns the error.
+more read after 20 ms. If both reads fail, the driver returns the error
+unless a verified GPIO0 repair allows another tuning attempt.
 If still unlocked after a successful read, the driver resets
 the demodulator and retries the original frequency once. On RTL28xxU
 devices with an R828D, the driver also puts the tuner into standby and
@@ -254,10 +328,14 @@ acquisition without transport-stream lock. To capture only rate-limited
 recovery summaries and tuner results, run the following commands. The
 Sony trace shows the stage, requested frequency, lock status and error.
 `cable_acquired` is -1 when unavailable. The tuner trace reports PLL lock
-and the applied filter code after successful programming.
+and the applied filter code after successful programming. The bridge
+trace shows the original GPIO registers when restoration is needed.
+Read and restore failures and the result of a retune after restoration
+are rate-limited and visible without enabling debug tracing.
 
 ```sh
 printf '%s\n' 'module cxd2841er format "cxd2841er recovery" +p' \
+  'module dvb_usb_rtl28xxu format "cxd2841er GPIO0" +p' \
   'module r820t format "r820t tune" +p' | sudo tee /proc/dynamic_debug/control >/dev/null
 ```
 
@@ -279,8 +357,8 @@ enable tracing before reconnecting the tuner. The messages show:
 
 - The failed tune-completion stage: bank selection, software reset, or TS enable.
 - TS-enable readback (`stage=TS verify`, `ts_enable=0x00` on success). An
-  acknowledged write that leaves output disabled returns `-EIO`; no automatic
-  reset or retry is added.
+  acknowledged write that leaves output disabled returns `-EIO`. The driver
+  retries setup once unless the tune is one-shot.
 - Requested delivery system, frequency, symbol rate or bandwidth, lock status,
   and return code. `ret=0` means no reported operation error; the `0x10` bit in
   `status` indicates lock. `wait_lock=0` means lock polling was skipped.
@@ -291,7 +369,9 @@ These filters leave the existing per-register debug dump disabled unless it
 was enabled separately. Turn off this module's debug messages afterward:
 
 ```sh
-printf '%s\n' 'module cxd2841er -p' 'module r820t format "r820t tune" -p' | sudo tee /proc/dynamic_debug/control >/dev/null
+printf '%s\n' 'module cxd2841er -p' \
+  'module dvb_usb_rtl28xxu format "cxd2841er GPIO0" -p' \
+  'module r820t format "r820t tune" -p' | sudo tee /proc/dynamic_debug/control >/dev/null
 ```
 
 ## The bug
@@ -418,7 +498,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.1.0`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.5`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -437,7 +517,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.1.0 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.5 --all
 ```
 
 ## Verify
