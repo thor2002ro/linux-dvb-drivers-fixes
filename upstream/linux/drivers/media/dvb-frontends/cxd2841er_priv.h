@@ -32,7 +32,7 @@
 #define CXD2841ER_STATS_ALL		0x1f
 
 /* Version this out-of-tree driver separately from the Linux kernel. */
-#define CXD2841ER_VERSION "1.1.11"
+#define CXD2841ER_VERSION "1.1.15"
 
 #define MAX_WRITE_REGSIZE	16
 #define LOG2_E_100X 144
@@ -43,9 +43,9 @@
  * Register offsets; select the indicated I2C target and bank separately.
  * Names describe this driver's use or matching Sony SDK register fields.
  * T/T2/C field names follow the 2013 Sony SDK in avlogic/AVL6862;
- * ISDB names follow the CXD285X SDK and matching CXD2856 decompiled writes.
- * Cable IMR width and trial rate names match the CXD2856 ISDB-C tables
- * and DVB-C decompile; retain this chip's different trial-rate values.
+ * ISDB names follow the CXD285X SDK.
+ * Cable IMR width and trial rate names match the CXD2856 ISDB-C tables.
+ * Retain this chip's different trial-rate values.
  * Retain vendor acronyms whose expansion is undocumented; later-chip names
  * do not establish identical silicon behavior or replacement setup values.
  * Block names identify the first byte; UNKNOWN keeps undocumented setup
@@ -265,7 +265,7 @@
 #define CXD2841ER_REG_SAT_CNR_QUICK_MONITOR	0x10
 
 /* SLV-T, bank 0xa3. */
-/* NetUP decompile confirms these satellite setup writes, but supplies no field names. */
+/* The satellite setup field at this address is undocumented. */
 #define CXD2841ER_REG_SAT_SETUP_A3_AC_UNKNOWN	0xac
 
 /* SLV-T, bank 0xab. */
@@ -291,7 +291,7 @@
 #define CXD2841ER_REG_DISEQC_TX_STATUS	0x10
 #define CXD2841ER_REG_DISEQC_TX_START	0x32
 #define CXD2841ER_REG_DISEQC_ENABLE	0x33
-/* Sony SetToneBurst decompile: BB:34 enables the burst; BB:35 selects A/B. */
+/* BB:34 enables the tone burst and BB:35 selects A/B. */
 #define CXD2841ER_REG_DISEQC_MINI_BURST_ENABLE	0x34
 #define CXD2841ER_REG_DISEQC_MINI_BURST_SELECT	0x35
 #define CXD2841ER_REG_DISEQC_CONTINUOUS_TONE	0x36

@@ -11,8 +11,8 @@ All eleven custom modules expose a version through their module metadata:
 
 | Module | Version |
 | --- | --- |
-| `cxd2841er` | 1.1.11 |
-| `r820t` | 1.0.3 |
+| `cxd2841er` | 1.1.15 |
+| `r820t` | 1.0.6 |
 | `mn88472` | 1.0.2 |
 | `mn88473` | 1.0.6 |
 | `rtl2832` | 1.0.0 |
@@ -21,9 +21,9 @@ All eleven custom modules expose a version through their module metadata:
 | `dvb-usb` | 1.0.5 |
 | `dvb_usb_v2` | 2.0.1 |
 | `dvb-usb-dib0700` | 1.0.3 |
-| `dvb-usb-rtl28xxu` | 1.0.0 |
+| `dvb-usb-rtl28xxu` | 1.0.1 |
 
-`CXD2841ER_VERSION` in `cxd2841er.c` is used by both the module metadata and
+`CXD2841ER_VERSION` in `cxd2841er_priv.h` is used by both the module metadata and
 the attachment log. Bump the affected module's version when releasing later
 driver changes.
 
@@ -41,12 +41,12 @@ disk does not replace a copy that is already loaded. A successful attachment
 also logs a line like:
 
 ```text
-cxd2841er v1.1.11: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
+cxd2841er v1.1.15: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 ```
 
 ## Module changes
 
-### `cxd2841er` 1.1.11
+### `cxd2841er` 1.1.15
 
 - Waits 15–20 ms after the Sony software reset, verifies that TS output was
   enabled, and returns failed bank, reset, TS, tuner, gate and IF operations.
@@ -63,8 +63,12 @@ cxd2841er v1.1.11: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   enabled by default, while block errors (`4`), bit errors (`8`) and detected
   DVB-C QAM (`16`) remain optional.
 
-### `r820t` 1.0.3
+### `r820t` 1.0.6
 
+- If both R828D calibration attempts return code 0 or 15, warns and uses
+  the narrowest filter for that tune. The next tune tries calibration again.
+- Invalidates cached filter calibration when initializing the tuner, even
+  if standby was skipped or failed before resetting the cached mode.
 - Returns I2C, gate, calibration, standby and tuning failures instead of
   continuing with stale state, including `-ETIMEDOUT` when the PLL does not
   lock without an earlier I/O error.
@@ -87,7 +91,7 @@ cxd2841er v1.1.11: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   PLP selection without leaking settings from a previous tune. Explicit PLP
   IDs use ID lookup; the automatic fallback uses index lookup.
 - Waits 10 ms after resetting the demodulator state machine before returning
-  from a successful tune, matching the vendor sequence.
+  from a successful tune.
 - Reports detected DVB-T modulation, hierarchy, code rates, FFT and guard;
   DVB-T2 modulation, code rate, FFT and guard; and DVB-C modulation and symbol
   rate only after complete valid reads.
@@ -104,52 +108,39 @@ cxd2841er v1.1.11: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Configures the DVB-T/C BER monitor before reading its counters. Checked masked
   writes clear BERSET1 bit 5 and select BERRDSET low nibble 5, preserving other
   bits. Disabled or unlocked BER collection performs no monitor operations.
-- Scales the BER length by `203*8`, matching the native `0x658` multiplier in
-  both Windows builds and the SDK. The earlier audit incorrectly attributed
-  `204*8` to Windows; the fresh decompr/native-instruction check corrects it.
+- Scales the BER measurement length by `203 * 8` bits.
 - Shares the signed, zero-clamped CNR conversion with MN88472; positive results
   retain millidecibel precision.
-
 - Included in the build, version checks, installation and removal alongside
   MN88472; requires `CONFIG_DVB_MN88473=m` in the target kernel configuration.
-
 - Exposes writable `stats_mask` with the same bit assignments as Sony and
   MN88472. Status is always read. The default `3` enables strength (`1`) and
   C/N (`2`); block counters (`4`) and bit counters (`8`, DVB-T/C only) are
   opt-in. Bit `16` is reserved for detected QAM, which is unsupported here.
   `0` reads status only and `31` enables every implemented statistics group.
   Disabled groups perform no measurement reads and report unavailable values.
-
 - Selects Astrometa's final serial variable-clock TS recipe during init and
   every tune: clears `TSSET2[3]`, writes `TSSET1=0x1d`, `CLKSET1=0x03` and
   `FIFOSET=0x05`. All operations are checked. This overrides the startup
-  table's fixed-clock defaults; merely matching those defaults missed the
-  Windows driver's subsequent TS mode switch.
-
-- Follows Astrometa's Windows upload sequence: writes `0xf0 = 0x20` before
-  entering download mode, uses single-byte writes through the fixed `0xf6`
-  program-data port, and pauses at least 1 ms every 200 bytes. On upload `-EAGAIN`
+  table's fixed-clock defaults.
+- Writes `0xf0 = 0x20` before entering download mode, uses single-byte
+  writes through the fixed `0xf6` program-data port, and pauses at least 1 ms every 200 bytes. On upload `-EAGAIN`
   or an image parity failure, re-enters download mode and restarts the entire
   image, with at most five attempts and a 20 ms pause between attempts.
   Permanent transfer errors return immediately.
-
 - Logs the upload attempt, failing byte offset and error; validates firmware size
   and transfer limits, and clears active/statistics state before initialization.
-
-- Applies all 573 vendor startup-default writes in their original order on
+- Applies all 573 startup register writes in their original order on
   first initialization after attachment, even if firmware survived a reboot.
   Firmware is then reloaded, followed by `0x1c:0x36 = 0x99`, a read, and a
   write of `0x00`. Each operation is checked; cleanup attempts the final zero
   even when the preceding write or read fails.
-
 - Checks parity before reusing firmware on a later initialization in the same
   attachment. Valid firmware is reused without replaying defaults or the
   `0x36` sequence. Failed initialization or corrupt firmware forces the full
   startup path on the next attempt.
-
 - Clears old lock and statistics on status-read errors and starts each status
   query unlocked, including inactive and early acquisition states.
-
 - Retains firmware parity checking before enabling output. Cold boot and repeated
   warm reboot with real MN88473 hardware still need verification.
 
@@ -210,7 +201,10 @@ cxd2841er v1.1.11: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Rounds bulk receive buffers upward to complete 512-byte USB packets. This
   prevents a final packet from overflowing the old 39,480-byte allocation.
 
-### `dvb-usb-rtl28xxu` 1.0.0
+### `dvb-usb-rtl28xxu` 1.0.1
+
+- Enables tuner recovery only for the CXD2837ER and R828D pairing.
+  Load this bridge together with `cxd2841er` 1.1.15 to enable it.
 
 - Treats an incomplete USB control transfer as `-EIO` rather than accepting it
   as a successful register operation.
@@ -226,7 +220,25 @@ TS warnings also include the readback value. A failed gate close or snapshot
 release is reported even when an earlier operation has already failed.
 
 Demodulator lock-wait expiry is reported too, without changing the existing
-frontend return value. No lock-wait warning is emitted when `NO_WAIT_LOCK`
+frontend return value. If a terrestrial or cable tune finishes unlocked,
+the next poll checks for late lock. A transient status read error gets one
+more read after 20 ms. If both reads fail, the driver returns the error.
+If still unlocked after a successful read, the driver resets
+the demodulator and retries the original frequency once. On RTL28xxU
+devices with an R828D, the driver also puts the tuner into standby and
+reinitializes its registers before retuning. This forces fresh filter
+calibration even at the same bandwidth and delivery system. One-shot and
+`NO_WAIT_LOCK` tunes skip this automatic lock recovery.
+
+After an unsuccessful reset, the frontend skips automatic resets for the
+last failed frequency and delivery system for 30 seconds. Explicit tuning
+requests still run. If R828D initialization failed, the next digital tune
+must successfully reinitialize the tuner before programming the frequency,
+even during cooldown. Changing the cached tuning parameters before the
+next poll cancels the queued retry. A lock on that channel clears the cooldown.
+If the carrier-offset adjustment loses lock, recovery uses the original frequency.
+
+No lock-wait warning is emitted when `NO_WAIT_LOCK`
 skips terrestrial/cable polling. Repeated warnings are rate-limited using the
 kernel's standard mechanism, so a persistent fault can suppress later messages.
 Successful tuning remains quiet unless debug tracing is enabled. These
@@ -235,6 +247,18 @@ transport packet or an application-side timeout.
 
 ```sh
 sudo dmesg -w | grep --line-buffered -E 'cxd2841er|r820t'
+```
+
+Cable timeouts report whether the last poll lacked acquisition or had
+acquisition without transport-stream lock. To capture only rate-limited
+recovery summaries and tuner results, run the following commands. The
+Sony trace shows the stage, requested frequency, lock status and error.
+`cable_acquired` is -1 when unavailable. The tuner trace reports PLL lock
+and the applied filter code after successful programming.
+
+```sh
+printf '%s\n' 'module cxd2841er format "cxd2841er recovery" +p' \
+  'module r820t format "r820t tune" +p' | sudo tee /proc/dynamic_debug/control >/dev/null
 ```
 
 The extra traces use the kernel's [dynamic debug](https://docs.kernel.org/admin-guide/dynamic-debug-howto.html)
@@ -267,7 +291,7 @@ These filters leave the existing per-register debug dump disabled unless it
 was enabled separately. Turn off this module's debug messages afterward:
 
 ```sh
-printf '%s\n' 'module cxd2841er -p' | sudo tee /proc/dynamic_debug/control >/dev/null
+printf '%s\n' 'module cxd2841er -p' 'module r820t format "r820t tune" -p' | sudo tee /proc/dynamic_debug/control >/dev/null
 ```
 
 ## The bug
@@ -341,15 +365,6 @@ are unchanged. These correctness changes do not establish an RF sensitivity gain
 
 ## Build
 
-Run the Panasonic host-driver regression checks with a C compiler and Python:
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-They exercise the actual driver function bodies with register mocks. Reception,
-counter lifetime and physical reset behavior still require hardware checks.
-
 Requires only the standard kernel build tree (headers + .config), no full kernel
 source:
 
@@ -403,7 +418,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.0.0`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.1.0`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -422,7 +437,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.0.0 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.1.0 --all
 ```
 
 ## Verify
@@ -450,7 +465,7 @@ sudo ./dvb-check --table --watch 1
 sudo ./dvb-check -a 0 -f 1 --table --watch 1
 # Allow more time for a slow USB tuner:
 sudo ./dvb-check --read-timeout 1 --table --watch 1
-# Explain statistics using the chip/driver investigations:
+# Show chip-specific statistics and diagnostics:
 sudo ./dvb-check --specialized --table --watch 1
 sudo ./dvb-check -a 0 -f 1 --specialized --kernel-log
 ```
@@ -509,7 +524,7 @@ the selected received PLP. The MN88473 profile explains that decoded
 modulation/FEC/guard readback is unimplemented and those tune properties can be
 cached requests. Sony's profile explains the one-second statistics cache and
 the separate detected-QAM mask bit. Panasonic negative C/N and relative AGC
-outside its 16-bit range are flagged for investigation without inventing RF
+outside its 16-bit range are flagged for review without inventing RF
 quality thresholds.
 Sony can expose pre-FEC bit counters while `postBER` remains unavailable
 (notably DVB-T/T2 and satellite); the specialized note identifies that case.

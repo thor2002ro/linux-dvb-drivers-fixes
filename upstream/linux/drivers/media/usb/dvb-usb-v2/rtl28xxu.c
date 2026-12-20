@@ -1027,6 +1027,8 @@ static int rtl2832u_frontend_attach(struct dvb_usb_adapter *adap)
 			cxd2837er_config.flags = (CXD2841ER_AUTO_IFHZ |
 				CXD2841ER_NO_AGCNEG | CXD2841ER_TSBITS |
 				CXD2841ER_EARLY_TUNE | CXD2841ER_TS_SERIAL);
+			if (dev->tuner == TUNER_RTL2832_R828D)
+				cxd2837er_config.flags |= CXD2841ER_RESET_TUNER;
 			adap->fe[1] = dvb_attach(cxd2841er_attach_t_c,
 						 &cxd2837er_config,
 						 &d->i2c_adap);
@@ -2021,7 +2023,7 @@ static struct usb_driver rtl28xxu_usb_driver = {
 
 module_usb_driver(rtl28xxu_usb_driver);
 
-MODULE_VERSION("1.0.0");
+MODULE_VERSION("1.0.1");
 MODULE_DESCRIPTION("Realtek RTL28xxU DVB USB driver");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_AUTHOR("Thomas Mair <thomas.mair86@googlemail.com>");

@@ -23,6 +23,7 @@
 #define CXD2841ER_NO_WAIT_LOCK	32	/* bit 5 */
 #define CXD2841ER_NO_AGCNEG	64	/* bit 6 */
 #define CXD2841ER_TSBITS	128	/* bit 7 */
+#define CXD2841ER_RESET_TUNER	256	/* bit 8 */
 
 enum cxd2841er_xtal {
 	SONY_XTAL_20500, /* 20.5 MHz */

@@ -1147,7 +1147,10 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 			if (priv->fil_cal_code && priv->fil_cal_code != 0x0f)
 				break;
 		}
-		/* narrowest */
+		if (i == 2 && priv->cfg->rafael_chip == CHIP_R828D)
+			dev_warn_ratelimited(&priv->i2c_props.adap->dev,
+				"r820t addr=0x%02x filter calibration code=%u after two attempts, using narrowest filter for this tune\n",
+				priv->i2c_props.addr, priv->fil_cal_code);
 		if (priv->fil_cal_code == 0x0f)
 			priv->fil_cal_code = 0;
 	}
@@ -1199,8 +1202,10 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 		return rc;
 
 	/* Store current standard. If it changes, re-calibrate the tuner */
+	/* Retry an inconclusive R828D calibration on the next tune. */
 	priv->delsys = delsys;
-	priv->type = type;
+	priv->type = priv->cfg->rafael_chip == CHIP_R828D && !priv->fil_cal_code ?
+		-1 : type;
 	priv->std = std;
 	priv->bw = bw;
 
@@ -1350,6 +1355,9 @@ static int generic_set_freq(struct dvb_frontend *fe,
 	if (rc < 0)
 		goto err;
 
+	dev_dbg_ratelimited(&priv->i2c_props.adap->dev,
+		"r820t tune addr=0x%02x frequency_hz=%u delsys=%u pll_lock=%d filter_code=%u\n",
+		priv->i2c_props.addr, freq, delsys, priv->has_lock, priv->fil_cal_code);
 	tuner_dbg("%s: PLL locked on frequency %d Hz, gain=%d\n",
 		  __func__, freq, r820t_read_gain(priv));
 
@@ -2165,6 +2173,22 @@ static int r820t_gpio(struct r820t_priv *priv, bool enable)
  * All driver locks and i2c control are only in this part of the code
  */
 
+/* Caller holds the tuner lock and has opened the I2C gate. */
+static int r820t_init_regs(struct r820t_priv *priv)
+{
+	int rc;
+
+	priv->type = -1;
+	rc = r820t_imr_callibrate(priv);
+	if (rc)
+		return rc;
+
+	rc = r820t_write(priv, 0x05, r820t_init_array, sizeof(r820t_init_array));
+	if (rc < 0)
+		priv->init_done = false;
+	return rc;
+}
+
 static int r820t_init(struct dvb_frontend *fe)
 {
 	struct r820t_priv *priv = fe->tuner_priv;
@@ -2173,6 +2197,7 @@ static int r820t_init(struct dvb_frontend *fe)
 	tuner_dbg("%s:\n", __func__);
 
 	mutex_lock(&priv->lock);
+	priv->type = -1;
 	priv->has_lock = false;
 	if (fe->ops.i2c_gate_ctrl) {
 		rc = fe->ops.i2c_gate_ctrl(fe, 1);
@@ -2180,15 +2205,7 @@ static int r820t_init(struct dvb_frontend *fe)
 			goto unlock;
 	}
 
-	rc = r820t_imr_callibrate(priv);
-	if (rc < 0)
-		goto err;
-
-	/* Initialize registers */
-	rc = r820t_write(priv, 0x05,
-			 r820t_init_array, sizeof(r820t_init_array));
-
-err:
+	rc = r820t_init_regs(priv);
 	if (fe->ops.i2c_gate_ctrl) {
 		gate_rc = fe->ops.i2c_gate_ctrl(fe, 0);
 		if (!rc)
@@ -2296,6 +2313,13 @@ static int r820t_set_params(struct dvb_frontend *fe)
 			goto unlock;
 	}
 
+	/* A failed recovery wake can leave the R828D only partly programmed. */
+	if (priv->cfg->rafael_chip == CHIP_R828D && !priv->init_done) {
+		rc = r820t_init_regs(priv);
+		if (rc < 0)
+			goto close_gate;
+	}
+
 	bw = (c->bandwidth_hz + 500000) / 1000000;
 	if (!bw)
 		bw = 8;
@@ -2303,6 +2327,7 @@ static int r820t_set_params(struct dvb_frontend *fe)
 	rc = generic_set_freq(fe, c->frequency, bw,
 			      V4L2_TUNER_DIGITAL_TV, 0, c->delivery_system);
 
+close_gate:
 	if (fe->ops.i2c_gate_ctrl) {
 		gate_rc = fe->ops.i2c_gate_ctrl(fe, 0);
 		if (!rc)
@@ -2486,7 +2511,7 @@ err_no_gate:
 }
 EXPORT_SYMBOL_GPL(r820t_attach);
 
-MODULE_VERSION("1.0.3");
+MODULE_VERSION("1.0.6");
 MODULE_DESCRIPTION("Rafael Micro r820t silicon tuner driver");
 MODULE_AUTHOR("Mauro Carvalho Chehab");
 MODULE_LICENSE("GPL v2");
