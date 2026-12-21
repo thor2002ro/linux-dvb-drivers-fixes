@@ -11,7 +11,7 @@ All eleven custom modules expose a version through their module metadata:
 
 | Module | Version |
 | --- | --- |
-| `cxd2841er` | 1.1.21 |
+| `cxd2841er` | 1.1.24 |
 | `r820t` | 1.0.9 |
 | `mn88472` | 1.0.2 |
 | `mn88473` | 1.0.6 |
@@ -41,12 +41,12 @@ disk does not replace a copy that is already loaded. A successful attachment
 also logs a line like:
 
 ```text
-cxd2841er v1.1.21: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
+cxd2841er v1.1.24: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 ```
 
 ## Module changes
 
-### `cxd2841er` 1.1.21
+### `cxd2841er` 1.1.24
 
 - Waits 15–20 ms after the Sony software reset, verifies that TS output was
   enabled, and returns failed bank, reset, TS, tuner, gate and IF operations.
@@ -258,7 +258,7 @@ cxd2841er v1.1.21: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   default size and skip the Sony route checks.
 
 - Enables tuner recovery only for the CXD2837ER and R828D pairing.
-  Load this bridge together with `cxd2841er` 1.1.21 to enable it.
+  Load this bridge together with `cxd2841er` 1.1.24 to enable it.
 
 - Treats an incomplete USB control transfer as `-EIO` rather than accepting it
   as a successful register operation.
@@ -303,7 +303,7 @@ Check the loaded value with
 It reads `Y` when enabled and `N` when disabled. Remove the option and reboot
 to restore the default.
 
-A transient status read error immediately after a blocking tune queues the
+A transient status read error during initial acquisition queues the
 same single retry as a lock timeout. A late lock clears the failure count
 and cooldown for the tuned channel even when new properties are staged.
 
@@ -387,6 +387,44 @@ rejection calibration unless `no_imr_cal=1`. The next tune recalibrates the
 filter. Both frontends share this state. A failed wake or ID check leaves
 recalibration pending.
 
+## Sony acquisition and Tvheadend
+
+The Sony terrestrial and cable frontend schedules lock checks through
+the DVB frontend thread at approximately 20 ms intervals. Initial tuning,
+carrier correction and full recovery each have a 2.5-second acquisition
+window. The DVB-C demodulator-only restart has a one-second window.
+The deadlines use elapsed time, including I²C traffic between polls.
+
+The frontend releases its semaphore between polls so status requests and
+new tunes can proceed while the signal settles. Individual I²C transfers,
+reset pulses and tuner calibration still run synchronously. A new tune,
+changed tuning properties, shutdown or reinitialization cancels pending
+acquisition. Carrier correction runs once per acquisition. The driver
+waits for the corrected signal before publishing lock and keeps the
+original RF frequency available for recovery. If early tuner programming
+fails, the retry records the normalized DVB-C bandwidth so the next poll
+does not mistake it for a channel change.
+
+On the CXD2837ER + R828D pairing, an unlocked automatic retry reports
+`FE_TIMEDOUT` through frontend events and `FE_READ_STATUS`. This includes
+a retry that checks for late lock during the reset cooldown. A late lock,
+new tune, shutdown or initialization clears the flag. Transient status read
+errors during acquisition or carrier correction leave the deadline unchanged.
+If the final poll still fails with a retryable bus error, the driver returns
+the error and retains the timeout for subsequent successful unlocked reads.
+A GPIO0 diagnostic read error also preserves the timeout. A failed reset or
+partial GPIO restore still requires hardware reinitialization.
+
+One-shot tunes allow time for initial lock and carrier correction without
+automatic recovery or timeout reporting. `NO_WAIT_LOCK` skips scheduled
+acquisition and timeout reporting.
+
+Use stock Tvheadend. Its service grace period and data timeout govern
+when a subscription can move to another eligible tuner. The frontend
+timeout flag alone does not force a switch. Check the subscription log
+for the failed service instance and replacement input. A locked frontend
+with no transport packets still depends on the stream timeout.
+
 ## Sony and R820T debug logs
 
 Failures are reported in `dmesg` without debug flags. Warnings cover I2C
@@ -405,9 +443,8 @@ unless a verified GPIO0 repair allows another tuning attempt.
 If the CXD2837ER and R828D are still unlocked on DVB-C Annex A at the
 requested frequency, the driver first restarts acquisition on the active
 demodulator. It disables TS output, reapplies bandwidth and IF settings,
-issues a software reset and verifies TS output is enabled. It polls up
-to 50 times at 20 ms intervals, adding about one second plus I²C time
-on failure. A lock here preserves the tuner PLL and filter calibration
+issues a software reset and verifies TS output is enabled. A lock during
+the next second preserves the tuner PLL and filter calibration
 and cancels further recovery, including any pending GPIO0 escalation.
 
 If acquisition still fails, the existing full recovery retries the original
@@ -478,9 +515,9 @@ enable tracing before reconnecting the tuner. The messages show:
 - TS-enable readback (`stage=TS verify`, `ts_enable=0x00` on success). An
   acknowledged write that leaves output disabled returns `-EIO`. The driver
   retries setup once unless the tune is one-shot.
-- Requested delivery system, frequency, symbol rate or bandwidth, lock status,
-  and return code. `ret=0` means no reported operation error; the `0x10` bit in
-  `status` indicates lock. `wait_lock=0` means lock polling was skipped.
+- Requested delivery system, frequency, symbol rate or bandwidth and setup
+  return code. A successful setup can still be waiting for lock. In recovery
+  summaries, status bit `0x10` indicates lock and `0x20` indicates timeout.
 - Snapshot-release errors alongside the original read error, even if both fail.
 - I2C addresses, crystal selection, and frontend flags at attachment.
 
@@ -620,7 +657,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.11`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.14`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -639,7 +676,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.11 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.14 --all
 ```
 
 ## Verify

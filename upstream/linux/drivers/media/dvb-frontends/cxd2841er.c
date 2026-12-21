@@ -60,6 +60,23 @@ enum cxd2841er_state {
 	STATE_INVALID
 };
 
+struct cxd2841er_acquisition {
+	enum {
+		CXD_TC_IDLE,
+		CXD_TC_WAIT_LOCK,
+		CXD_TC_WAIT_OFFSET,
+		CXD_TC_RECHECK,
+		CXD_TC_WAIT_CABLE,
+	} phase;
+	unsigned long deadline;
+	u32 corrected_frequency;
+	u8 cable_before;
+	bool retry;
+	bool reset_attempted;
+	bool demod_only;
+	enum { CXD_GPIO_NONE, CXD_GPIO_RESET, CXD_GPIO_RESTORE } gpio;
+};
+
 struct cxd2841er_priv {
 	struct dvb_frontend		frontend;
 	struct i2c_adapter		*i2c;
@@ -75,6 +92,8 @@ struct cxd2841er_priv {
 	unsigned long			stats_time;
 	int				tune_error;
 	bool			retry_tune;
+	bool			recovery_exhausted;
+	struct cxd2841er_acquisition acq;
 	u32			retry_frequency;
 	u32			retry_delsys;
 	u32			retry_bandwidth;
@@ -1922,7 +1941,22 @@ static int cxd2841er_read_status_tc(struct dvb_frontend *fe,
 		}
 	}
 done:
+	if (!ret && (*status & FE_HAS_LOCK))
+		priv->recovery_exhausted = false;
+	else if (!ret && priv->recovery_exhausted)
+		*status |= FE_TIMEDOUT;
 	dev_dbg(&priv->i2c->dev, "%s(): status 0x%x\n", __func__, *status);
+	return ret;
+}
+
+/* The initial lock can still be lost when we apply carrier correction. */
+static int cxd2841er_report_status_tc(struct dvb_frontend *fe, enum fe_status *status)
+{
+	struct cxd2841er_priv *priv = fe->demodulator_priv;
+	int ret = cxd2841er_read_status_tc(fe, status);
+
+	if (!ret && priv->acq.phase == CXD_TC_WAIT_LOCK)
+		*status &= ~FE_HAS_LOCK;
 	return ret;
 }
 
@@ -5787,8 +5821,7 @@ done:
 
 static int cxd2841er_set_frontend_tc(struct dvb_frontend *fe)
 {
-	int ret = 0, timeout;
-	enum fe_status status = 0;
+	int ret = 0;
 	struct cxd2841er_priv *priv = fe->demodulator_priv;
 	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
 
@@ -5920,43 +5953,28 @@ static int cxd2841er_set_frontend_tc(struct dvb_frontend *fe)
 	}
 
 	ret = cxd2841er_tune_done(priv);
-	if (ret)
-		goto done;
-
-	if (priv->flags & CXD2841ER_NO_WAIT_LOCK)
-		goto done;
-
-	timeout = 2500;
-	while (timeout > 0) {
-		ret = cxd2841er_read_status_tc(fe, &status);
-		if (ret)
-			goto done;
-		if (status & FE_HAS_LOCK)
-			break;
-		msleep(20);
-		timeout -= 20;
-	}
-	if (!(status & FE_HAS_LOCK)) {
-		const char *stage = "demod lock wait expired";
-		char cable_stage[64];
-
-		if (priv->system == SYS_DVBC_ANNEX_A) {
-			snprintf(cable_stage, sizeof(cable_stage),
-				 "demod lock wait expired (%s) reg88=0x%02x",
-				 priv->cable_status & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT ?
-				 "no TS lock" : "no acquisition", priv->cable_status);
-			stage = cable_stage;
-		}
-		cxd2841er_warn_tune(priv, stage, -ETIMEDOUT);
-	}
 done:
 	priv->tune_error = ret;
 	cxd2841er_warn_tune(priv, __func__, ret);
 	dev_dbg(&priv->i2c->dev,
-		"%s(): delsys=%u frequency=%u bandwidth=%u wait_lock=%u status=0x%x ret=%d\n",
-		__func__, p->delivery_system, p->frequency, p->bandwidth_hz,
-		!(priv->flags & CXD2841ER_NO_WAIT_LOCK), status, ret);
+		"%s(): delsys=%u frequency=%u bandwidth=%u ret=%d\n",
+		__func__, p->delivery_system, p->frequency, p->bandwidth_hz, ret);
 	return ret;
+}
+
+static void cxd2841er_warn_lock_timeout(struct cxd2841er_priv *priv)
+{
+	const char *stage = "demod lock wait expired";
+	char cable_stage[64];
+
+	if (priv->system == SYS_DVBC_ANNEX_A) {
+		snprintf(cable_stage, sizeof(cable_stage),
+			 "demod lock wait expired (%s) reg88=0x%02x",
+			 priv->cable_status & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT ?
+			 "no TS lock" : "no acquisition", priv->cable_status);
+		stage = cable_stage;
+	}
+	cxd2841er_warn_tune(priv, stage, -ETIMEDOUT);
 }
 
 static bool cxd2841er_retryable_tune_error(int error)
@@ -6027,87 +6045,138 @@ static bool cxd2841er_same_tune(const struct cxd2841er_priv *priv,
 	       priv->retry_fec == p->fec_inner;
 }
 
-/* Keep the R828D PLL and filter calibration intact on the first attempt. */
-static int cxd2841er_restart_cable(struct dvb_frontend *fe, enum fe_status *status)
+static void cxd2841er_save_tune(struct cxd2841er_priv *priv,
+				 const struct dtv_frontend_properties *p, u32 frequency)
 {
-	struct cxd2841er_priv *priv = fe->demodulator_priv;
-	int ret, elapsed;
-
-	ret = cxd2841er_retune_active(priv, &fe->dtv_property_cache);
-	if (ret)
-		return ret;
-	ret = cxd2841er_tune_done(priv);
-	if (ret)
-		return ret;
-
-	for (elapsed = 0; elapsed < 1000; elapsed += 20) {
-		msleep(20);
-		ret = cxd2841er_read_status_tc(fe, status);
-		if (ret || (*status & FE_HAS_LOCK))
-			return ret;
+	/* Compare the normalized bandwidth and the original RF frequency. */
+	if (!cxd2841er_same_tune(priv, p, frequency)) {
+		priv->channel_was_locked = false;
+		priv->gpio_reset_unlocked = false;
+		priv->soft_failures = 0;
 	}
-	return 0;
+	priv->retry_frequency = frequency;
+	priv->retry_delsys = p->delivery_system;
+	priv->retry_bandwidth = p->bandwidth_hz;
+	priv->retry_stream_id = p->stream_id;
+	priv->retry_symbol_rate = p->symbol_rate;
+	priv->retry_modulation = p->modulation;
+	priv->retry_inversion = p->inversion;
+	priv->retry_fec = p->fec_inner;
 }
 
+static int cxd2841er_tc_offset(struct cxd2841er_priv *priv, u32 bandwidth, int *offset)
+{
+	switch (priv->system) {
+	case SYS_ISDBT:
+		return cxd2841er_get_carrier_offset_i(priv, bandwidth, offset);
+	case SYS_DVBT:
+		return cxd2841er_get_carrier_offset_t(priv, bandwidth, offset);
+	case SYS_DVBT2:
+		return cxd2841er_get_carrier_offset_t2(priv, bandwidth, offset);
+	case SYS_DVBC_ANNEX_A:
+		return cxd2841er_get_carrier_offset_c(priv, offset);
+	default:
+		return -EINVAL;
+	}
+}
+
+/* The DVB thread releases its frontend semaphore between scheduled polls. */
 static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 			     bool re_tune,
 			     unsigned int mode_flags,
 			     unsigned int *delay,
 			     enum fe_status *status)
 {
-	int ret, carrier_offset;
 	struct cxd2841er_priv *priv = fe->demodulator_priv;
+	struct cxd2841er_acquisition *a = &priv->acq;
 	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
 	bool oneshot = mode_flags & FE_TUNE_MODE_ONESHOT;
-	bool allow_retry = re_tune && !oneshot;
-	bool retry = !re_tune && priv->retry_tune && !oneshot;
+	bool wait = !(priv->flags & CXD2841ER_NO_WAIT_LOCK);
 	bool gpio_enabled = fe->callback && (priv->flags & CXD2841ER_RESET_TUNER);
 	bool cooldown = priv->failed_frequency == p->frequency &&
 			priv->failed_delsys == p->delivery_system &&
 			time_before(jiffies, priv->recovery_after);
-	bool reset_attempted = false;
-	bool gpio_reset = false;
-	bool demod_only = priv->retry_demod_only;
-	const char *gpio_action = NULL;
+	bool allow_retry, exhausted;
+	bool status_failed = false;
 	u32 frequency = p->frequency;
 	const char *stage = "setup retry";
+	int ret, carrier_offset;
 
 	*status = 0;
 	*delay = HZ / 5;
-	re_tune |= retry;
-	priv->retry_tune = false;
-	priv->retry_demod_only = false;
-
-	/* Userspace can stage new properties before issuing DTV_TUNE. */
-	if (retry && !cxd2841er_same_tune(priv, p, frequency))
-		retry = re_tune = false;
-
-	/* Check for late lock before resetting on a queued acquisition retry. */
-	if (retry && !priv->tune_error) {
-		stage = "late lock check";
+	if (re_tune || (oneshot && (priv->retry_tune || a->retry))) {
+		priv->recovery_exhausted = false;
+		priv->retry_tune = false;
+		a->phase = CXD_TC_IDLE;
+	}
+	/* Staged properties must never start a tune or continue an old one. */
+	if (!re_tune && (a->phase != CXD_TC_IDLE || priv->retry_tune) &&
+	    !cxd2841er_same_tune(priv, p, frequency)) {
+		a->phase = CXD_TC_IDLE;
+		priv->retry_tune = false;
+	}
+	if (a->phase == CXD_TC_IDLE) {
+		*a = (struct cxd2841er_acquisition) {
+			.retry = priv->retry_tune,
+			.demod_only = priv->retry_demod_only,
+		};
+		priv->retry_tune = false;
+		priv->retry_demod_only = false;
+	}
+	allow_retry = !a->retry && !oneshot;
+	if (a->phase == CXD_TC_WAIT_LOCK || a->phase == CXD_TC_WAIT_OFFSET) {
+		if (a->reset_attempted)
+			stage = "recovery acquisition";
+		goto poll;
+	}
+	if (!re_tune && !a->retry) {
 		ret = cxd2841er_read_status_tc(fe, status);
-		if (cxd2841er_retryable_tune_error(ret)) {
-			stage = "late lock recheck";
-			msleep(20);
-			ret = cxd2841er_read_status_tc(fe, status);
-		}
 		if (ret)
 			goto error;
-		if (*status & FE_HAS_LOCK)
-			goto out;
-		if (cooldown) {
-			stage = "reset cooldown";
-			goto out;
-		}
-		if (demod_only && priv->state == STATE_ACTIVE_TC &&
-		    priv->system == SYS_DVBC_ANNEX_A) {
-			u8 before = priv->cable_status;
+		goto out;
+	}
 
+	if (a->retry && !priv->tune_error) {
+		ret = cxd2841er_read_status_tc(fe, status);
+		if (a->phase != CXD_TC_WAIT_CABLE) {
+			stage = a->phase == CXD_TC_RECHECK ?
+				"late lock recheck" : "late lock check";
+			if (a->phase != CXD_TC_RECHECK &&
+			    cxd2841er_retryable_tune_error(ret)) {
+				a->phase = CXD_TC_RECHECK;
+				goto pending;
+			}
+			if (ret)
+				goto status_error;
+			if (*status & FE_HAS_LOCK)
+				goto out;
+			if (cooldown) {
+				stage = "reset cooldown";
+				goto out;
+			}
+		}
+		if (a->demod_only && priv->state == STATE_ACTIVE_TC &&
+		    priv->system == SYS_DVBC_ANNEX_A) {
+			if (a->phase != CXD_TC_WAIT_CABLE) {
+				a->cable_before = priv->cable_status;
+				ret = cxd2841er_retune_active(priv, p);
+				if (!ret)
+					ret = cxd2841er_tune_done(priv);
+				if (!ret) {
+					a->phase = CXD_TC_WAIT_CABLE;
+					a->deadline = jiffies + msecs_to_jiffies(1000);
+					goto pending;
+				}
+			} else if (time_before(jiffies, a->deadline) &&
+				   ((!ret && !(*status & FE_HAS_LOCK)) ||
+				    cxd2841er_retryable_tune_error(ret))) {
+				*status = 0;
+				goto pending;
+			}
 			stage = "DVB-C acquisition restart";
-			ret = cxd2841er_restart_cable(fe, status);
 			dev_dbg_ratelimited(&priv->i2c->dev,
 				"cxd2841er recovery frequency=%u Hz stage=%s reg88_before=0x%02x reg88_last=0x%02x lock=%d error=%d\n",
-				frequency, stage, before, priv->cable_status,
+				frequency, stage, a->cable_before, priv->cable_status,
 				!!(*status & FE_HAS_LOCK), ret);
 			if (!ret && (*status & FE_HAS_LOCK))
 				goto out;
@@ -6116,7 +6185,7 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 				goto error;
 			}
 		}
-		reset_attempted = true;
+		a->reset_attempted = true;
 		if (priv->soft_failures >= 3 && gpio_enabled &&
 		    !time_before(jiffies, priv->gpio_after)) {
 			stage = "GPIO0 reset";
@@ -6124,15 +6193,15 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 					   CXD2841ER_GPIO_RESET,
 					   priv->gpio_reset_unlocked);
 			if (ret != -EBUSY) {
-				gpio_action = "reset";
-				gpio_reset = true;
+				a->gpio = CXD_GPIO_RESET;
 				priv->gpio_reset_unlocked = false;
 				priv->soft_failures = 0;
 				priv->gpio_after = jiffies + 300 * HZ;
 			}
 		}
 reinit:
-		if (gpio_action) {
+		status_failed = false;
+		if (a->gpio) {
 			/* A GPIO transition can invalidate the previous demod mode. */
 			priv->state = STATE_INVALID;
 			if (!ret) {
@@ -6173,74 +6242,59 @@ reinit:
 			"demod and tuner retune" : "demod retune";
 	}
 
-	dev_dbg(&priv->i2c->dev, "%s(): re_tune %d bandwidth=%d\n", __func__,
-			re_tune, p->bandwidth_hz);
-	if (re_tune) {
-		ret = cxd2841er_set_frontend_tc(fe);
-		if (ret)
-			goto setup_error;
-		ret = cxd2841er_read_status_tc(fe, status);
-		if (ret)
-			goto status_error;
-		if (*status & FE_HAS_LOCK) {
-			switch (priv->system) {
-			case SYS_ISDBT:
-				ret = cxd2841er_get_carrier_offset_i(
-						priv, p->bandwidth_hz,
-						&carrier_offset);
-				if (ret)
-					goto error;
-				break;
-			case SYS_DVBT:
-				ret = cxd2841er_get_carrier_offset_t(
-					priv, p->bandwidth_hz,
-					&carrier_offset);
-				if (ret)
-					goto error;
-				break;
-			case SYS_DVBT2:
-				ret = cxd2841er_get_carrier_offset_t2(
-					priv, p->bandwidth_hz,
-					&carrier_offset);
-				if (ret)
-					goto error;
-				break;
-			case SYS_DVBC_ANNEX_A:
-				ret = cxd2841er_get_carrier_offset_c(
-					priv, &carrier_offset);
-				if (ret)
-					goto error;
-				break;
-			default:
-				dev_dbg(&priv->i2c->dev,
-					"%s(): invalid delivery system %d\n",
-					__func__, priv->system);
-				ret = -EINVAL;
+	ret = cxd2841er_set_frontend_tc(fe);
+	if (!a->retry)
+		cxd2841er_save_tune(priv, p, frequency);
+	else if (!ret)
+		/* Early tuner failure can precede DVB-C bandwidth normalization. */
+		priv->retry_bandwidth = p->bandwidth_hz;
+	if (ret)
+		goto setup_error;
+	a->phase = CXD_TC_WAIT_LOCK;
+	a->deadline = jiffies + msecs_to_jiffies(2500);
+poll:
+	ret = cxd2841er_read_status_tc(fe, status);
+	if (ret) {
+		*status = 0;
+		if (wait && cxd2841er_retryable_tune_error(ret) &&
+		    time_before(jiffies, a->deadline))
+			goto pending;
+		goto status_error;
+	}
+	if (*status & FE_HAS_LOCK) {
+		if (a->phase == CXD_TC_WAIT_LOCK) {
+			ret = cxd2841er_tc_offset(priv, p->bandwidth_hz, &carrier_offset);
+			if (ret)
 				goto error;
-			}
-			dev_dbg(&priv->i2c->dev, "%s(): carrier offset %d\n",
-				__func__, carrier_offset);
-			p->frequency += carrier_offset;
+			a->corrected_frequency = frequency + carrier_offset;
+			p->frequency = a->corrected_frequency;
 			ret = cxd2841er_set_frontend_tc(fe);
+			p->frequency = frequency;
 			if (ret)
 				goto setup_error;
+			a->phase = CXD_TC_WAIT_OFFSET;
+			a->deadline = jiffies + msecs_to_jiffies(2500);
+			goto poll;
 		}
-	}
-	ret = cxd2841er_read_status_tc(fe, status);
-	if (ret)
-		goto status_error;
-	if (re_tune && !oneshot && !(priv->flags & CXD2841ER_NO_WAIT_LOCK) &&
-	    !(*status & FE_HAS_LOCK)) {
+		p->frequency = a->corrected_frequency;
+	} else if (wait) {
+		if (time_before(jiffies, a->deadline))
+			goto pending;
+		cxd2841er_warn_lock_timeout(priv);
 		/* A failed carrier correction needs the original RF frequency back. */
-		priv->retry_demod_only = allow_retry && p->frequency == frequency &&
+		priv->retry_demod_only = allow_retry &&
+			(a->phase != CXD_TC_WAIT_OFFSET || a->corrected_frequency == frequency) &&
 			p->delivery_system == SYS_DVBC_ANNEX_A &&
 			(priv->flags & CXD2841ER_RESET_TUNER);
-		p->frequency = frequency;
 		priv->retry_tune = allow_retry;
 	}
 	goto out;
+pending:
+	*delay = msecs_to_jiffies(20);
+	return 0;
 status_error:
-	if (priv->flags & CXD2841ER_NO_WAIT_LOCK)
+	status_failed = cxd2841er_retryable_tune_error(ret);
+	if (!wait)
 		goto error;
 setup_error:
 	priv->retry_tune = allow_retry && cxd2841er_retryable_tune_error(ret);
@@ -6248,22 +6302,10 @@ error:
 	p->frequency = frequency;
 	*status = 0;
 out:
-	if (re_tune && !retry) {
-		/* Compare the normalized bandwidth and the original RF frequency. */
-		if (!cxd2841er_same_tune(priv, p, frequency)) {
-			priv->channel_was_locked = false;
-			priv->gpio_reset_unlocked = false;
-			priv->soft_failures = 0;
-		}
-		priv->retry_frequency = frequency;
-		priv->retry_delsys = p->delivery_system;
-		priv->retry_bandwidth = p->bandwidth_hz;
-		priv->retry_stream_id = p->stream_id;
-		priv->retry_symbol_rate = p->symbol_rate;
-		priv->retry_modulation = p->modulation;
-		priv->retry_inversion = p->inversion;
-		priv->retry_fec = p->fec_inner;
-	}
+	/* A diagnostic GPIO read must not erase the acquisition result. */
+	exhausted = a->retry && wait && !oneshot && (!ret || status_failed) &&
+		    !(*status & FE_HAS_LOCK);
+	a->phase = CXD_TC_IDLE;
 	if (*status & FE_HAS_LOCK) {
 		priv->channel_was_locked = true;
 		priv->gpio_reset_unlocked = false;
@@ -6271,19 +6313,19 @@ out:
 		if (priv->failed_frequency == priv->retry_frequency &&
 		    priv->failed_delsys == priv->retry_delsys)
 			priv->failed_frequency = 0;
-	} else if (reset_attempted ||
-		   (retry && gpio_enabled && !cooldown &&
+	} else if (a->reset_attempted ||
+		   (a->retry && gpio_enabled && !cooldown &&
 		    !(priv->flags & CXD2841ER_NO_WAIT_LOCK) &&
 		    cxd2841er_retryable_tune_error(ret))) {
 		/* A low GPIO0 can also prevent setup or late-lock reads. */
-		if (!gpio_action && gpio_enabled) {
+		if (!a->gpio && gpio_enabled) {
 			int check = fe->callback(priv->i2c, DVB_FRONTEND_COMPONENT_DEMOD,
 						 CXD2841ER_GPIO_VERIFY, 0);
 
 			/* Only a verified repair warrants one more initialization. */
 			if (check == CXD2841ER_GPIO_RESTORED) {
-				gpio_action = "restore";
-				reset_attempted = true;
+				a->gpio = CXD_GPIO_RESTORE;
+				a->reset_attempted = true;
 				priv->soft_failures = 0;
 				ret = 0;
 				goto reinit;
@@ -6299,22 +6341,28 @@ out:
 				ret = check;
 			}
 		}
-		if (gpio_reset && !ret)
+		if (a->gpio == CXD_GPIO_RESET && !ret)
 			priv->gpio_reset_unlocked = true;
 		if (ret)
 			priv->soft_failures = 0;
-		else if (!gpio_action && priv->channel_was_locked &&
+		else if (!a->gpio && priv->channel_was_locked &&
 			 priv->soft_failures < 3)
 			priv->soft_failures++;
 		priv->failed_frequency = frequency;
 		priv->failed_delsys = p->delivery_system;
 		priv->recovery_after = jiffies + 30 * HZ;
 	}
-	if (gpio_action)
+	/* FE_READ_STATUS must see the same result as the frontend thread. */
+	if (exhausted && !priv->tune_error && (priv->flags & CXD2841ER_RESET_TUNER)) {
+		priv->recovery_exhausted = true;
+		*status |= FE_TIMEDOUT;
+	}
+	if (a->gpio)
 		dev_info_ratelimited(&priv->i2c->dev,
 			"cxd2841er GPIO0 %s frequency=%u Hz stage=%s lock=%d error=%d\n",
-			gpio_action, frequency, stage, !!(*status & FE_HAS_LOCK), ret);
-	if (retry)
+			a->gpio == CXD_GPIO_RESET ? "reset" : "restore",
+			frequency, stage, !!(*status & FE_HAS_LOCK), ret);
+	if (a->retry)
 		dev_dbg_ratelimited(&priv->i2c->dev,
 			"cxd2841er recovery addr=0x%02x delsys=%u frequency=%u Hz stage=%s status=0x%x lock=%d cable_acquired=%d error=%d\n",
 			priv->i2c_addr_slvt, p->delivery_system, frequency,
@@ -6407,6 +6455,8 @@ static int cxd2841er_shutdown_tc(struct dvb_frontend *fe)
 
 	dev_dbg(&priv->i2c->dev, "%s()\n", __func__);
 
+	priv->recovery_exhausted = false;
+	priv->acq.phase = CXD_TC_IDLE;
 	priv->retry_tune = false;
 	if (priv->state == STATE_INVALID)
 		return priv->tune_error;
@@ -6694,6 +6744,9 @@ static int cxd2841er_init_tc(struct dvb_frontend *fe)
 	struct cxd2841er_priv *priv = fe->demodulator_priv;
 	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
 
+	priv->recovery_exhausted = false;
+	priv->acq.phase = CXD_TC_IDLE;
+	priv->retry_tune = false;
 	cxd2841er_init_stats(fe);
 
 	dev_dbg(&priv->i2c->dev, "%s() bandwidth_hz=%d\n",
@@ -6926,7 +6979,7 @@ static const struct dvb_frontend_ops cxd2841er_t_c_ops = {
 	.release = cxd2841er_release,
 	.set_frontend = cxd2841er_set_frontend_tc,
 	.get_frontend = cxd2841er_get_frontend,
-	.read_status = cxd2841er_read_status_tc,
+	.read_status = cxd2841er_report_status_tc,
 	.tune = cxd2841er_tune_tc,
 	.i2c_gate_ctrl = cxd2841er_i2c_gate_ctrl,
 	.get_frontend_algo = cxd2841er_get_algo
