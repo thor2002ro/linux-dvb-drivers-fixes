@@ -339,6 +339,8 @@ struct dvb_usb_adapter {
 #define ADAP_INIT                0
 #define ADAP_SLEEP               1
 #define ADAP_STREAMING           2
+#define ADAP_DISCONNECTING       3
+#define ADAP_FE_POWERED          4
 	unsigned long state_bits;
 
 	/* dvb */
@@ -413,5 +415,7 @@ extern int dvb_usbv2_generic_write(struct dvb_usb_device *, u8 *, u16);
 extern int dvb_usbv2_generic_rw_locked(struct dvb_usb_device *,
 		u8 *, u16, u8 *, u16);
 extern int dvb_usbv2_generic_write_locked(struct dvb_usb_device *, u8 *, u16);
+
+bool dvb_usbv2_ts_missing(struct dvb_usb_adapter *adap, bool locked);
 
 #endif

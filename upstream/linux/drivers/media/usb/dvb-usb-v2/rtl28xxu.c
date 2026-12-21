@@ -8,6 +8,11 @@
  */
 
 #include "rtl28xxu.h"
+#include <linux/regmap.h>
+
+static bool large_bulk;
+module_param(large_bulk, bool, 0444);
+MODULE_PARM_DESC(large_bulk, "Use three 24064-byte buffers on high-speed R828D/CXD2837ER devices");
 
 static int rtl28xxu_disable_rc;
 module_param_named(disable_rc, rtl28xxu_disable_rc, int, 0644);
@@ -700,11 +705,25 @@ err:
 static int rtl28xxu_read_config(struct dvb_usb_device *d)
 {
 	struct rtl28xxu_dev *dev = d_to_priv(d);
+	struct dvb_usb_device_properties *props;
+	int ret;
 
 	if (dev->chip_id == CHIP_ID_RTL2831U)
 		return rtl2831u_read_config(d);
-	else
-		return rtl2832u_read_config(d);
+
+	ret = rtl2832u_read_config(d);
+	if (ret || !large_bulk || d->udev->speed != USB_SPEED_HIGH ||
+	    dev->tuner != TUNER_RTL2832_R828D ||
+	    dev->slave_demod != SLAVE_DEMOD_CXD2837ER)
+		return ret;
+
+	props = devm_kmemdup(&d->intf->dev, d->props, sizeof(*props), GFP_KERNEL);
+	if (!props)
+		return -ENOMEM;
+	props->adapter[0].stream.count = 3;
+	props->adapter[0].stream.u.bulk.buffersize = 128 * 188;
+	d->props = props;
+	return 0;
 }
 
 static int rtl28xxu_identify_state(struct dvb_usb_device *d, const char **name)
@@ -1046,6 +1065,93 @@ unlock_device:
 	return ret;
 }
 
+static int rtl2832u_verify_ts(struct dvb_usb_device *d)
+{
+	struct rtl28xxu_dev *dev = d->priv;
+	struct regmap *map = dev->rtl2832_platform_data.regmap;
+	static const struct {
+		u16 reg;
+		u8 mask, val;
+	} route[] = {
+		{ 0x101, BIT(2), 0 },
+		{ 0x10c, 0xff, 0x5f }, { 0x10d, 0xff, 0xff },
+		/* PID filter controls share the PIP register. */
+		{ 0x021, BIT(3), BIT(3) },
+		{ 0x0bc, 0xff, 0x18 },
+		{ 0x192, 0xff, 0x7f }, { 0x193, 0xff, 0xf7 },
+		{ 0x194, 0xff, 0xff },
+	};
+	unsigned int i, val, restored = 0;
+	bool changed;
+	int ret;
+
+	if (!map)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(route); i++) {
+		ret = regmap_update_bits_check(map, route[i].reg, route[i].mask,
+					       route[i].val, &changed);
+		if (ret)
+			return ret;
+		if (!changed)
+			continue;
+		ret = regmap_read(map, route[i].reg, &val);
+		if (ret || (val & route[i].mask) != route[i].val)
+			return ret ?: -EIO;
+		restored++;
+	}
+	if (restored)
+		dev_info_ratelimited(&d->udev->dev, "restored %u slave TS registers\n",
+				     restored);
+	return 0;
+}
+
+static int rtl2832u_cxd_tune(struct dvb_frontend *fe, bool re_tune,
+			     unsigned int mode, unsigned int *delay,
+			     enum fe_status *status)
+{
+	struct dvb_usb_adapter *adap = fe_to_adap(fe);
+	struct dvb_usb_device *d = adap_to_d(adap);
+	struct rtl28xxu_dev *dev = d->priv;
+	bool locked;
+	int ret, err;
+
+	ret = dev->cxd_tune(fe, re_tune, mode, delay, status);
+	locked = !ret && (*status & FE_HAS_LOCK);
+	if (re_tune || !locked) {
+		dev->ts_verified = false;
+		dev->ts_retry = jiffies;
+	}
+	if (!device_trylock(&d->udev->dev))
+		return ret;
+	if (!mutex_trylock(&adap->demux.mutex))
+		goto out;
+	if (d->udev->state != USB_STATE_CONFIGURED || !d->powered ||
+	    adap->active_fe != 1 || adap->suspend_resume_active ||
+	    test_bit(ADAP_INIT, &adap->state_bits) ||
+	    test_bit(ADAP_SLEEP, &adap->state_bits))
+		goto unlock;
+
+	if (dvb_usbv2_ts_missing(adap, locked && !re_tune &&
+				 !(mode & FE_TUNE_MODE_ONESHOT) &&
+				 test_bit(ADAP_STREAMING, &adap->state_bits)))
+		dev->ts_verified = false;
+	if (locked && !dev->ts_verified && time_after_eq(jiffies, dev->ts_retry)) {
+		err = rtl2832u_verify_ts(d);
+		if (err) {
+			dev_warn_ratelimited(&d->udev->dev, "slave TS check failed=%d\n", err);
+			dev->ts_retry = jiffies + 3 * HZ;
+		} else {
+			dev->ts_verified = true;
+		}
+	}
+unlock:
+	mutex_unlock(&adap->demux.mutex);
+out:
+	device_unlock(&d->udev->dev);
+	return ret;
+}
+
 static int rtl2832u_frontend_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap_to_d(adap);
@@ -1173,6 +1279,10 @@ static int rtl2832u_frontend_attach(struct dvb_usb_adapter *adap)
 			if (!adap->fe[1])
 				goto err_slave_demod_failed;
 			adap->fe[1]->id = 1;
+			if (dev->tuner == TUNER_RTL2832_R828D && adap->fe[1]->ops.tune) {
+				dev->cxd_tune = adap->fe[1]->ops.tune;
+				adap->fe[1]->ops.tune = rtl2832u_cxd_tune;
+			}
 			if (cxd2837er_gpio_reset && dev->tuner == TUNER_RTL2832_R828D)
 				adap->fe[1]->callback = rtl2832u_cxd_callback;
 			dev->i2c_client_slave_demod = NULL;
@@ -2167,7 +2277,7 @@ static struct usb_driver rtl28xxu_usb_driver = {
 
 module_usb_driver(rtl28xxu_usb_driver);
 
-MODULE_VERSION("1.0.8");
+MODULE_VERSION("1.0.9");
 MODULE_DESCRIPTION("Realtek RTL28xxU DVB USB driver");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_AUTHOR("Thomas Mair <thomas.mair86@googlemail.com>");

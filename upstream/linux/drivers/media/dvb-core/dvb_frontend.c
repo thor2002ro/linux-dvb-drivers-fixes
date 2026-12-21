@@ -37,6 +37,8 @@
 #include <media/dvbdev.h>
 #include <linux/dvb/version.h>
 
+#include "dvb_resume.h"
+
 static int dvb_frontend_debug;
 static int dvb_shutdown_timeout;
 static int dvb_force_auto_inversion;
@@ -2996,30 +2998,39 @@ int dvb_frontend_suspend(struct dvb_frontend *fe)
 }
 EXPORT_SYMBOL(dvb_frontend_suspend);
 
-int dvb_frontend_resume(struct dvb_frontend *fe)
+static int dvb_frontend_resume_hw(struct dvb_frontend *fe)
 {
 	struct dvb_frontend_private *fepriv = fe->frontend_priv;
-	int ret = 0;
+	int ret = 0, tuner_ret = 0;
 
 	dev_dbg(fe->dvb->device, "%s: adap=%d fe=%d\n", __func__, fe->dvb->num,
 		fe->id);
 
-	fe->exit = DVB_FE_DEVICE_RESUME;
 	if (fe->ops.resume)
 		ret = fe->ops.resume(fe);
 	else if (fe->ops.init)
 		ret = fe->ops.init(fe);
 
 	if (fe->ops.tuner_ops.resume)
-		ret = fe->ops.tuner_ops.resume(fe);
+		tuner_ret = fe->ops.tuner_ops.resume(fe);
 	else if (fe->ops.tuner_ops.init)
-		ret = fe->ops.tuner_ops.init(fe);
+		tuner_ret = fe->ops.tuner_ops.init(fe);
 
 	if (fe->ops.set_tone && fepriv->tone != -1)
 		fe->ops.set_tone(fe, fepriv->tone);
 	if (fe->ops.set_voltage && fepriv->voltage != -1)
 		fe->ops.set_voltage(fe, fepriv->voltage);
 
+	return ret ?: tuner_ret;
+}
+
+int dvb_frontend_resume(struct dvb_frontend *fe)
+{
+	struct dvb_frontend_private *fepriv = fe->frontend_priv;
+	int ret;
+
+	fe->exit = DVB_FE_DEVICE_RESUME;
+	ret = dvb_frontend_resume_hw(fe);
 	fe->exit = DVB_FE_NO_EXIT;
 	fepriv->state = FESTATE_RETUNE;
 	dvb_frontend_wakeup(fe);
@@ -3027,6 +3038,29 @@ int dvb_frontend_resume(struct dvb_frontend *fe)
 	return ret;
 }
 EXPORT_SYMBOL(dvb_frontend_resume);
+
+/* The tuning thread is already awake during a deferred USB resume retry. */
+int dvb_frontend_retry_resume(struct dvb_frontend *fe)
+{
+	struct dvb_frontend_private *fepriv = fe->frontend_priv;
+	int ret;
+
+	/* Never wait on a thread which may itself be waiting for feed stop. */
+	if (down_trylock(&fepriv->sem))
+		return -EAGAIN;
+	if (fe->exit != DVB_FE_NO_EXIT || !fepriv->thread) {
+		ret = -ENODEV;
+	} else {
+		ret = dvb_frontend_resume_hw(fe);
+		if (!ret) {
+			fepriv->state = FESTATE_RETUNE;
+			dvb_frontend_wakeup(fe);
+		}
+	}
+	up(&fepriv->sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dvb_frontend_retry_resume);
 
 int dvb_register_frontend(struct dvb_adapter *dvb,
 			  struct dvb_frontend *fe)

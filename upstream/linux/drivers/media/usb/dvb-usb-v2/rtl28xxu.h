@@ -59,6 +59,10 @@
 
 
 struct rtl28xxu_dev {
+	int (*cxd_tune)(struct dvb_frontend *, bool, unsigned int,
+			unsigned int *, enum fe_status *);
+	bool ts_verified;
+	unsigned long ts_retry;
 	u8 buf[128];
 	u8 chip_id;
 	u8 tuner;

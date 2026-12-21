@@ -20,6 +20,18 @@ struct dvb_usb_urb {
 	struct usb_data_stream *stream;
 	struct urb *urb;
 	struct work_struct resubmit_work;
+
+	/* The first URB owns recovery for the entire bulk endpoint. */
+	struct delayed_work recovery;
+	struct mutex lock;
+	atomic_t pending;
+	bool running;
+	bool monitor;
+	bool missing;
+	unsigned long next_check;
+	unsigned long last_ts;
+	unsigned long next_warning;
+	unsigned int failures;
 };
 
 static bool usb_urb_terminal_error(int ret)
@@ -40,20 +52,113 @@ static void usb_urb_resubmit_work(struct work_struct *work)
 				    "stream URB resubmit failed: %d\n", ret);
 }
 
+static void usb_bulk_error(struct dvb_usb_urb *queue, struct urb *urb,
+			   int ret, const char *phase)
+{
+	if (usb_urb_terminal_error(ret) || !READ_ONCE(queue->running) ||
+	    atomic_xchg(&queue->pending, 1))
+		return;
+
+	dev_warn_ratelimited(&queue->stream->udev->dev,
+			     "bulk ep=%02x %s failed=%d bytes=%d/%d, scheduling recovery\n",
+			     queue->stream->props.endpoint, phase, ret,
+			     urb->actual_length, urb->transfer_buffer_length);
+	schedule_delayed_work(&queue->recovery,
+			      msecs_to_jiffies(100 << READ_ONCE(queue->failures)));
+}
+
+static bool usb_bulk_has_ts(const u8 *buf, int len)
+{
+	int i;
+
+	if (len == 188 || len == 376)
+		return buf[0] == 0x47 && (len == 188 || buf[188] == 0x47);
+
+	for (i = 0; i < 188 && i + 376 < len; i++)
+		if (buf[i] == 0x47 && buf[i + 188] == 0x47 &&
+		    buf[i + 376] == 0x47)
+			return true;
+	return false;
+}
+
+/* Caller serializes feed changes. Filtered streams may legitimately be idle. */
+bool dvb_usbv2_ts_missing(struct dvb_usb_adapter *adap, bool locked)
+{
+	struct usb_data_stream *stream = &adap->stream;
+	struct dvb_usb_urb *queue;
+	unsigned long now = jiffies;
+
+	if (!stream->urbs_initialized || stream->props.type != USB_BULK)
+		return false;
+	queue = stream->urb_list[0]->context;
+	if (!locked || adap->pid_filtering || !READ_ONCE(queue->running) ||
+	    atomic_read(&queue->pending)) {
+		WRITE_ONCE(queue->monitor, false);
+		return false;
+	}
+	if (!READ_ONCE(queue->monitor)) {
+		WRITE_ONCE(queue->last_ts, now);
+		queue->missing = false;
+		WRITE_ONCE(queue->monitor, true);
+		return false;
+	}
+	if (!time_after_eq(now, READ_ONCE(queue->last_ts) + 3 * HZ)) {
+		if (queue->missing)
+			dev_info_ratelimited(&stream->udev->dev,
+					     "adapter=%d ep=%02x MPEG-TS sync restored\n",
+					     adap->dvb_adap.num, stream->props.endpoint);
+		queue->missing = false;
+		return false;
+	}
+	if (queue->missing && !time_after_eq(now, queue->next_check))
+		return false;
+
+	if (!queue->missing || time_after_eq(now, queue->next_warning)) {
+		dev_warn_ratelimited(&stream->udev->dev,
+				     "adapter=%d ep=%02x locked without MPEG-TS sync for at least 3s, checking route\n",
+				     adap->dvb_adap.num, stream->props.endpoint);
+		queue->next_warning = now + 30 * HZ;
+	}
+	queue->missing = true;
+	queue->next_check = now + 3 * HZ;
+	return true;
+}
+EXPORT_SYMBOL_GPL(dvb_usbv2_ts_missing);
+
+static void usb_bulk_complete(struct urb *urb)
+{
+	struct dvb_usb_urb *request = urb->context;
+	struct usb_data_stream *stream = request->stream;
+	struct dvb_usb_urb *queue = stream->urb_list[0]->context;
+	int len = urb->actual_length;
+	int ret;
+
+	if (!READ_ONCE(queue->running) || atomic_read(&queue->pending))
+		return;
+	if (urb->status || len < 0 || len > urb->transfer_buffer_length) {
+		usb_bulk_error(queue, urb, urb->status ?: -EOVERFLOW, "completion");
+		return;
+	}
+	if (len) {
+		/* A submitted queue can still stall on its first transfer. */
+		if (READ_ONCE(queue->failures))
+			WRITE_ONCE(queue->failures, 0);
+		if (READ_ONCE(queue->monitor) &&
+		    usb_bulk_has_ts(urb->transfer_buffer, len))
+			WRITE_ONCE(queue->last_ts, jiffies);
+		stream->complete(stream, urb->transfer_buffer, len);
+	}
+	ret = usb_submit_urb(urb, GFP_ATOMIC);
+	if (ret)
+		usb_bulk_error(queue, urb, ret, "resubmit");
+}
+
 static void usb_urb_complete(struct urb *urb)
 {
 	struct dvb_usb_urb *request = urb->context;
 	struct usb_data_stream *stream = request->stream;
-	int ptype = usb_pipetype(urb->pipe);
 	int i, ret;
 	u8 *b;
-
-	dev_dbg_ratelimited(&stream->udev->dev,
-			"%s: %s urb completed status=%d length=%d/%d pack_num=%d errors=%d\n",
-			__func__, ptype == PIPE_ISOCHRONOUS ? "isoc" : "bulk",
-			urb->status, urb->actual_length,
-			urb->transfer_buffer_length,
-			urb->number_of_packets, urb->error_count);
 
 	switch (urb->status) {
 	case 0:         /* success */
@@ -68,46 +173,30 @@ static void usb_urb_complete(struct urb *urb)
 		dev_dbg_ratelimited(&stream->udev->dev,
 				"%s: urb completion failed=%d\n",
 				__func__, urb->status);
-		if (ptype == PIPE_BULK)
-			goto resubmit;
 		break;
 	}
 
 	b = (u8 *) urb->transfer_buffer;
-	switch (ptype) {
-	case PIPE_ISOCHRONOUS:
-		for (i = 0; i < urb->number_of_packets; i++) {
-			if (urb->iso_frame_desc[i].status != 0)
-				dev_dbg(&stream->udev->dev,
-						"%s: iso frame descriptor has an error=%d\n",
-						__func__,
-						urb->iso_frame_desc[i].status);
-			else if (urb->iso_frame_desc[i].actual_length > 0)
-				stream->complete(stream,
-					b + urb->iso_frame_desc[i].offset,
-					urb->iso_frame_desc[i].actual_length);
+	for (i = 0; i < urb->number_of_packets; i++) {
+		if (urb->iso_frame_desc[i].status != 0)
+			dev_dbg(&stream->udev->dev,
+					"%s: iso frame descriptor has an error=%d\n",
+					__func__,
+					urb->iso_frame_desc[i].status);
+		else if (urb->iso_frame_desc[i].actual_length > 0)
+			stream->complete(stream,
+				b + urb->iso_frame_desc[i].offset,
+				urb->iso_frame_desc[i].actual_length);
 
-			urb->iso_frame_desc[i].status = 0;
-			urb->iso_frame_desc[i].actual_length = 0;
-		}
-		break;
-	case PIPE_BULK:
-		if (urb->actual_length > 0)
-			stream->complete(stream, b, urb->actual_length);
-		break;
-	default:
-		dev_err(&stream->udev->dev,
-				"%s: unknown endpoint type in completion handler\n",
-				KBUILD_MODNAME);
-		return;
+		urb->iso_frame_desc[i].status = 0;
+		urb->iso_frame_desc[i].actual_length = 0;
 	}
-resubmit:
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
 	if (ret && !usb_urb_terminal_error(ret))
 		schedule_work(&request->resubmit_work);
 }
 
-int usb_urb_killv2(struct usb_data_stream *stream)
+static void usb_urb_drain(struct usb_data_stream *stream)
 {
 	int i;
 
@@ -121,13 +210,93 @@ int usb_urb_killv2(struct usb_data_stream *stream)
 		usb_unpoison_urb(urb);
 	}
 	stream->urbs_submitted = 0;
+}
+
+static int usb_urb_submit_all(struct usb_data_stream *stream)
+{
+	int i, ret;
+
+	for (i = 0; i < stream->urbs_initialized; i++) {
+		ret = usb_submit_urb(stream->urb_list[i], GFP_ATOMIC);
+		if (ret)
+			return ret;
+		stream->urbs_submitted++;
+	}
+	return 0;
+}
+
+static void usb_bulk_recover(struct work_struct *work)
+{
+	struct dvb_usb_urb *queue = container_of(to_delayed_work(work),
+						struct dvb_usb_urb, recovery);
+	struct usb_data_stream *stream = queue->stream;
+	struct usb_device *udev = stream->udev;
+	const char *stage = "clear halt";
+	int ret;
+
+	mutex_lock(&queue->lock);
+	if (!queue->running)
+		goto out;
+	/* PM and disconnect can hold the device lock while draining us. */
+	if (!device_trylock(&udev->dev)) {
+		schedule_delayed_work(&queue->recovery, msecs_to_jiffies(100));
+		goto out;
+	}
+	if (udev->state != USB_STATE_CONFIGURED)
+		goto unlock;
+
+	usb_urb_drain(stream);
+	WRITE_ONCE(queue->monitor, false);
+	WRITE_ONCE(queue->failures, min(queue->failures + 1, 5U));
+	ret = usb_clear_halt(udev, queue->urb->pipe);
+	if (!ret) {
+		stage = "resubmit";
+		atomic_set(&queue->pending, 0);
+		ret = usb_urb_submit_all(stream);
+		if (ret) {
+			atomic_set(&queue->pending, 1);
+			usb_urb_drain(stream);
+		}
+	}
+	if (!ret) {
+		dev_info_ratelimited(&udev->dev, "bulk ep=%02x restarted (%d URBs)\n",
+				     stream->props.endpoint, stream->urbs_submitted);
+	} else if (!usb_urb_terminal_error(ret)) {
+		unsigned int retry_ms = 250 << queue->failures;
+
+		dev_warn_ratelimited(&udev->dev,
+				     "bulk ep=%02x %s failed=%d, retry in %u ms\n",
+				     stream->props.endpoint, stage, ret, retry_ms);
+		mod_delayed_work(system_wq, &queue->recovery,
+				 msecs_to_jiffies(retry_ms));
+	}
+unlock:
+	device_unlock(&udev->dev);
+out:
+	mutex_unlock(&queue->lock);
+}
+
+int usb_urb_killv2(struct usb_data_stream *stream)
+{
+	struct dvb_usb_urb *queue;
+
+	if (!stream->urbs_initialized)
+		return 0;
+	queue = stream->urb_list[0]->context;
+	mutex_lock(&queue->lock);
+	WRITE_ONCE(queue->running, false);
+	usb_urb_drain(stream);
+	mutex_unlock(&queue->lock);
+	/* No completion can enqueue new work after the drain. */
+	cancel_delayed_work_sync(&queue->recovery);
 	return 0;
 }
 
 int usb_urb_submitv2(struct usb_data_stream *stream,
 		struct usb_data_stream_properties *props)
 {
-	int i, ret;
+	struct dvb_usb_urb *queue;
+	int ret;
 
 	if (props) {
 		ret = usb_urb_reconfig(stream, props);
@@ -137,19 +306,29 @@ int usb_urb_submitv2(struct usb_data_stream *stream,
 	if (!stream->urbs_initialized)
 		return -EINVAL;
 
-	for (i = 0; i < stream->urbs_initialized; i++) {
-		dev_dbg(&stream->udev->dev, "%s: submit urb=%d\n", __func__, i);
-		ret = usb_submit_urb(stream->urb_list[i], GFP_ATOMIC);
-		if (ret) {
-			dev_err(&stream->udev->dev,
-					"%s: could not submit urb no. %d - get them all back\n",
-					KBUILD_MODNAME, i);
-			usb_urb_killv2(stream);
-			return ret;
-		}
-		stream->urbs_submitted++;
+	queue = stream->urb_list[0]->context;
+	mutex_lock(&queue->lock);
+	if (queue->running) {
+		mutex_unlock(&queue->lock);
+		return -EBUSY;
 	}
-	return 0;
+	queue->failures = 0;
+	WRITE_ONCE(queue->monitor, false);
+	atomic_set(&queue->pending, 0);
+	WRITE_ONCE(queue->running, true);
+	ret = usb_urb_submit_all(stream);
+	if (ret) {
+		WRITE_ONCE(queue->running, false);
+		usb_urb_drain(stream);
+	}
+	mutex_unlock(&queue->lock);
+	if (ret) {
+		cancel_delayed_work_sync(&queue->recovery);
+		if (props)
+			dev_err_ratelimited(&stream->udev->dev,
+					    "stream submission failed=%d\n", ret);
+	}
+	return ret;
 }
 
 static int usb_urb_free_urbs(struct usb_data_stream *stream)
@@ -185,6 +364,10 @@ static struct urb *usb_urb_alloc(struct usb_data_stream *stream, int frames)
 		return NULL;
 	}
 
+	if (!stream->urbs_initialized) {
+		mutex_init(&request->lock);
+		INIT_DELAYED_WORK(&request->recovery, usb_bulk_recover);
+	}
 	request->stream = stream;
 	request->urb = urb;
 	INIT_WORK(&request->resubmit_work, usb_urb_resubmit_work);
@@ -211,7 +394,7 @@ static int usb_urb_alloc_bulk_urbs(struct usb_data_stream *stream)
 						stream->props.endpoint),
 				stream->buf_list[i],
 				stream->props.u.bulk.buffersize,
-				usb_urb_complete, stream->urb_list[i]->context);
+				usb_bulk_complete, stream->urb_list[i]->context);
 
 		stream->urbs_initialized++;
 	}
@@ -285,7 +468,7 @@ static int usb_alloc_stream_buffers(struct usb_data_stream *stream, int num,
 			__func__,  num * size);
 
 	for (stream->buf_num = 0; stream->buf_num < num; stream->buf_num++) {
-		stream->buf_list[stream->buf_num] = kzalloc(size, GFP_ATOMIC);
+		stream->buf_list[stream->buf_num] = kzalloc(size, GFP_KERNEL);
 		if (!stream->buf_list[stream->buf_num]) {
 			dev_dbg(&stream->udev->dev, "%s: alloc buf=%d failed\n",
 					__func__, stream->buf_num);

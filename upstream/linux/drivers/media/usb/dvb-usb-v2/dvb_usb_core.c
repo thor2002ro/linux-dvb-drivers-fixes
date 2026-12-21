@@ -7,6 +7,7 @@
  */
 
 #include "dvb_usb_common.h"
+#include "../../dvb-core/dvb_resume.h"
 #include <media/media-device.h>
 
 static int dvb_usbv2_disable_rc_polling;
@@ -196,34 +197,157 @@ static int dvb_usbv2_remote_exit(struct dvb_usb_device *d)
 	#define dvb_usbv2_remote_exit(args...)
 #endif
 
+struct dvb_usb_resume {
+	struct delayed_work work;
+	struct dvb_usb_adapter *adap;
+	unsigned int retries;
+	unsigned long next_warning;
+	int init_error;
+};
+
+static bool dvb_usb_resume_retryable(int err)
+{
+	return err != -ENODEV && err != -ESHUTDOWN && err != -ENOENT &&
+	       err != -ECONNRESET && err != -EPERM;
+}
+
+/* Called under the demux mutex, with the original feeds still registered. */
+static int dvb_usb_resume_stream(struct dvb_usb_adapter *adap)
+{
+	struct dvb_usb_resume *resume = adap->stream.user_priv;
+	struct dvb_usb_device *d = adap_to_d(adap);
+	struct dvb_frontend *fe = adap->fe[adap->active_fe];
+	const char *stage = "frontend";
+	unsigned int delay;
+	int ret;
+
+	ret = READ_ONCE(resume->init_error);
+	if (ret) {
+#if IS_MODULE(CONFIG_DVB_CORE)
+		if (resume->retries && dvb_usb_resume_retryable(ret)) {
+			ret = dvb_frontend_retry_resume(fe);
+			WRITE_ONCE(resume->init_error, ret);
+		}
+#else
+		/* Built-in DVB core only exposes asynchronous reinitialization. */
+		if (dvb_usb_resume_retryable(ret))
+			dvb_frontend_reinitialise(fe);
+#endif
+		if (ret)
+			goto failed;
+	}
+
+	stage = "submit URBs";
+	ret = usb_urb_submitv2(&adap->stream, NULL);
+	if (!ret && d->props->streaming_ctrl) {
+		stage = "start stream";
+		ret = d->props->streaming_ctrl(fe, 1);
+		if (ret) {
+			d->props->streaming_ctrl(fe, 0);
+			usb_urb_killv2(&adap->stream);
+		}
+	}
+	if (!ret) {
+		if (resume->retries)
+			dev_info_ratelimited(&d->udev->dev,
+					     "adapter=%d fe=%d stream resumed, feeds=%u\n",
+					     adap->dvb_adap.num, fe->id, adap->feed_count);
+		return 0;
+	}
+
+failed:
+	delay = 0;
+	if (dvb_usb_resume_retryable(ret)) {
+		delay = 250 << resume->retries;
+		resume->retries = min(resume->retries + 1, 5U);
+		schedule_delayed_work(&resume->work, msecs_to_jiffies(delay));
+		if (delay != 250 && time_before(jiffies, resume->next_warning))
+			return ret;
+		resume->next_warning = jiffies + 30 * HZ;
+	}
+	dev_err_ratelimited(&d->udev->dev,
+			    "adapter=%d fe=%d resume %s failed=%d feeds=%u retry_ms=%u\n",
+			    adap->dvb_adap.num, fe->id, stage, ret,
+			    adap->feed_count, delay);
+	return ret;
+}
+
+static void dvb_usb_resume_work(struct work_struct *work)
+{
+	struct dvb_usb_resume *resume = container_of(to_delayed_work(work),
+						     struct dvb_usb_resume, work);
+	struct dvb_usb_adapter *adap = resume->adap;
+	struct dvb_usb_device *d = adap_to_d(adap);
+
+	/* Stop and PM cancel this work synchronously under these locks. */
+	if (!device_trylock(&d->udev->dev))
+		goto retry;
+	if (!mutex_trylock(&adap->demux.mutex)) {
+		device_unlock(&d->udev->dev);
+		goto retry;
+	}
+	if (d->udev->state == USB_STATE_CONFIGURED &&
+	    !adap->suspend_resume_active && adap->active_fe >= 0 &&
+	    !test_bit(ADAP_DISCONNECTING, &adap->state_bits) &&
+	    test_bit(ADAP_STREAMING, &adap->state_bits) && adap->feed_count)
+		dvb_usb_resume_stream(adap);
+	mutex_unlock(&adap->demux.mutex);
+	device_unlock(&d->udev->dev);
+	return;
+retry:
+	schedule_delayed_work(&resume->work, msecs_to_jiffies(250));
+}
+
+static void dvb_usb_stop_stream(struct dvb_usb_adapter *adap)
+{
+	struct dvb_usb_resume *resume = adap->stream.user_priv;
+
+	cancel_delayed_work_sync(&resume->work);
+	usb_urb_killv2(&adap->stream);
+}
+
 static void dvb_usb_data_complete(struct usb_data_stream *stream, u8 *buf,
 		size_t len)
 {
-	struct dvb_usb_adapter *adap = stream->user_priv;
+	struct dvb_usb_adapter *adap = container_of(stream, struct dvb_usb_adapter,
+						     stream);
+
 	dvb_dmx_swfilter(&adap->demux, buf, len);
 }
 
 static void dvb_usb_data_complete_204(struct usb_data_stream *stream, u8 *buf,
 		size_t len)
 {
-	struct dvb_usb_adapter *adap = stream->user_priv;
+	struct dvb_usb_adapter *adap = container_of(stream, struct dvb_usb_adapter,
+						     stream);
+
 	dvb_dmx_swfilter_204(&adap->demux, buf, len);
 }
 
 static void dvb_usb_data_complete_raw(struct usb_data_stream *stream, u8 *buf,
 		size_t len)
 {
-	struct dvb_usb_adapter *adap = stream->user_priv;
+	struct dvb_usb_adapter *adap = container_of(stream, struct dvb_usb_adapter,
+						     stream);
+
 	dvb_dmx_swfilter_raw(&adap->demux, buf, len);
 }
 
 static int dvb_usbv2_adapter_stream_init(struct dvb_usb_adapter *adap)
 {
+	struct dvb_usb_resume *resume;
+
+	resume = devm_kzalloc(&adap_to_d(adap)->intf->dev, sizeof(*resume),
+			      GFP_KERNEL);
+	if (!resume)
+		return -ENOMEM;
+	resume->adap = adap;
+	INIT_DELAYED_WORK(&resume->work, dvb_usb_resume_work);
 	dev_dbg(&adap_to_d(adap)->udev->dev, "%s: adap=%d\n", __func__,
 			adap->id);
 
 	adap->stream.udev = adap_to_d(adap)->udev;
-	adap->stream.user_priv = adap;
+	adap->stream.user_priv = resume;
 	adap->stream.complete = dvb_usb_data_complete;
 
 	return usb_urb_initv2(&adap->stream, &adap->props->stream);
@@ -248,6 +372,11 @@ static int dvb_usb_start_feed(struct dvb_demux_feed *dvbdmxfeed)
 			__func__, adap->id, adap->active_fe, dvbdmxfeed->type,
 			adap->pid_filtering ? "yes" : "no", dvbdmxfeed->pid,
 			dvbdmxfeed->pid, dvbdmxfeed->index);
+
+	if (test_bit(ADAP_DISCONNECTING, &adap->state_bits))
+		return -ENODEV;
+	if (adap->suspend_resume_active)
+		return -EBUSY;
 
 	/* wait init is done */
 	wait_on_bit(&adap->state_bits, ADAP_INIT, TASK_UNINTERRUPTIBLE);
@@ -409,8 +538,7 @@ static int dvb_usb_stop_feed(struct dvb_demux_feed *dvbdmxfeed)
 					KBUILD_MODNAME, ret);
 	}
 
-	/* kill USB streaming packets */
-	usb_urb_killv2(&adap->stream);
+	dvb_usb_stop_stream(adap);
 
 	/* clear 'streaming' status bit */
 	clear_bit(ADAP_STREAMING, &adap->state_bits);
@@ -553,6 +681,10 @@ static int dvb_usbv2_adapter_dvb_exit(struct dvb_usb_adapter *adap)
 			adap->id);
 
 	if (adap->dvb_adap.priv) {
+		mutex_lock(&adap->demux.mutex);
+		set_bit(ADAP_DISCONNECTING, &adap->state_bits);
+		dvb_usb_stop_stream(adap);
+		mutex_unlock(&adap->demux.mutex);
 		dvb_net_release(&adap->dvb_net);
 		adap->demux.dmx.close(&adap->demux.dmx);
 		dvb_dmxdev_release(&adap->dmxdev);
@@ -593,6 +725,8 @@ static int dvb_usb_fe_init(struct dvb_frontend *fe)
 	int ret;
 	struct dvb_usb_adapter *adap = fe->dvb->priv;
 	struct dvb_usb_device *d = adap_to_d(adap);
+	struct dvb_usb_resume *resume = adap->stream.user_priv;
+
 	dev_dbg(&d->udev->dev, "%s: adap=%d fe=%d\n", __func__, adap->id,
 			fe->id);
 
@@ -601,9 +735,16 @@ static int dvb_usb_fe_init(struct dvb_frontend *fe)
 		set_bit(ADAP_INIT, &adap->state_bits);
 	}
 
-	ret = dvb_usbv2_device_power_ctrl(d, 1);
-	if (ret < 0)
-		goto err;
+	/* A frontend-thread reinitialization reuses the active power reference. */
+	if (!test_bit(ADAP_FE_POWERED, &adap->state_bits)) {
+		ret = dvb_usbv2_device_power_ctrl(d, 1);
+		if (ret < 0) {
+			d->powered--;
+			goto err;
+		}
+		set_bit(ADAP_FE_POWERED, &adap->state_bits);
+	}
+	ret = 0;
 
 	if (d->props->frontend_ctrl) {
 		ret = d->props->frontend_ctrl(fe, 1);
@@ -617,6 +758,9 @@ static int dvb_usb_fe_init(struct dvb_frontend *fe)
 			goto err;
 	}
 err:
+	/* A successful tuner init can mask a failed demodulator init. */
+	if (adap->suspend_resume_active || IS_BUILTIN(CONFIG_DVB_CORE))
+		WRITE_ONCE(resume->init_error, ret);
 	if (!adap->suspend_resume_active) {
 		clear_bit(ADAP_INIT, &adap->state_bits);
 		smp_mb__after_atomic();
@@ -650,9 +794,11 @@ static int dvb_usb_fe_sleep(struct dvb_frontend *fe)
 			ret = cleanup_ret;
 	}
 
-	cleanup_ret = dvb_usbv2_device_power_ctrl(d, 0);
-	if (!ret)
-		ret = cleanup_ret;
+	if (test_and_clear_bit(ADAP_FE_POWERED, &adap->state_bits)) {
+		cleanup_ret = dvb_usbv2_device_power_ctrl(d, 0);
+		if (!ret)
+			ret = cleanup_ret;
+	}
 
 	if (!adap->suspend_resume_active) {
 		adap->active_fe = -1;
@@ -1080,13 +1226,16 @@ int dvb_usbv2_suspend(struct usb_interface *intf, pm_message_t msg)
 		active_fe = d->adapter[i].active_fe;
 		if (d->adapter[i].dvb_adap.priv && active_fe != -1) {
 			fe = d->adapter[i].fe[active_fe];
+			mutex_lock(&d->adapter[i].demux.mutex);
 			d->adapter[i].suspend_resume_active = true;
 
-			if (d->props->streaming_ctrl)
+			if (test_bit(ADAP_STREAMING, &d->adapter[i].state_bits) &&
+			    d->props->streaming_ctrl)
 				d->props->streaming_ctrl(fe, 0);
 
 			/* stop usb streaming */
-			usb_urb_killv2(&d->adapter[i].stream);
+			dvb_usb_stop_stream(&d->adapter[i]);
+			mutex_unlock(&d->adapter[i].demux.mutex);
 
 			ret = dvb_frontend_suspend(fe);
 		}
@@ -1098,25 +1247,38 @@ EXPORT_SYMBOL(dvb_usbv2_suspend);
 
 static int dvb_usbv2_resume_common(struct dvb_usb_device *d)
 {
-	int ret = 0, i, active_fe;
-	struct dvb_frontend *fe;
-	dev_dbg(&d->udev->dev, "%s:\n", __func__);
+	int ret = 0, i;
 
 	for (i = 0; i < MAX_NO_OF_ADAPTER_PER_DEVICE; i++) {
-		active_fe = d->adapter[i].active_fe;
-		if (d->adapter[i].dvb_adap.priv && active_fe != -1) {
-			fe = d->adapter[i].fe[active_fe];
+		struct dvb_usb_adapter *adap = &d->adapter[i];
+		struct dvb_usb_resume *resume = adap->stream.user_priv;
+		struct dvb_frontend *fe;
+		int err;
 
-			ret = dvb_frontend_resume(fe);
+		if (!adap->dvb_adap.priv || adap->active_fe == -1)
+			continue;
+		fe = adap->fe[adap->active_fe];
+		WRITE_ONCE(resume->init_error, 0);
+		err = dvb_frontend_resume(fe);
+		if (!err)
+			err = READ_ONCE(resume->init_error);
 
-			/* resume usb streaming */
-			usb_urb_submitv2(&d->adapter[i].stream, NULL);
-
-			if (d->props->streaming_ctrl)
-				d->props->streaming_ctrl(fe, 1);
-
-			d->adapter[i].suspend_resume_active = false;
+		mutex_lock(&adap->demux.mutex);
+		adap->suspend_resume_active = false;
+		if (test_bit(ADAP_STREAMING, &adap->state_bits)) {
+			resume->retries = 0;
+			WRITE_ONCE(resume->init_error, err);
+			err = dvb_usb_resume_stream(adap);
+		} else if (err) {
+			dev_err_ratelimited(&d->udev->dev,
+					    "adapter=%d fe=%d frontend resume failed=%d (idle)\n",
+					    adap->dvb_adap.num, fe->id, err);
+			if (dvb_usb_resume_retryable(err))
+				dvb_frontend_reinitialise(fe);
 		}
+		mutex_unlock(&adap->demux.mutex);
+		if (!ret)
+			ret = err;
 	}
 
 	/* start remote controller poll */
@@ -1155,7 +1317,7 @@ int dvb_usbv2_reset_resume(struct usb_interface *intf)
 }
 EXPORT_SYMBOL(dvb_usbv2_reset_resume);
 
-MODULE_VERSION("2.0.1");
+MODULE_VERSION("2.0.3");
 MODULE_AUTHOR("Patrick Boettcher <patrick.boettcher@posteo.de>");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_DESCRIPTION("DVB USB common");

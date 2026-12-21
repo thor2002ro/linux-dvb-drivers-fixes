@@ -17,11 +17,11 @@ All eleven custom modules expose a version through their module metadata:
 | `mn88473` | 1.0.6 |
 | `rtl2832` | 1.0.0 |
 | `tda18250` | 1.0.0 |
-| `dvb-core` | 1.0.0 |
+| `dvb-core` | 1.0.1 |
 | `dvb-usb` | 1.0.5 |
-| `dvb_usb_v2` | 2.0.1 |
+| `dvb_usb_v2` | 2.0.3 |
 | `dvb-usb-dib0700` | 1.0.3 |
-| `dvb-usb-rtl28xxu` | 1.0.8 |
+| `dvb-usb-rtl28xxu` | 1.0.9 |
 
 `CXD2841ER_VERSION` in `cxd2841er_priv.h` is used by both the module metadata and
 the attachment log. Bump the affected module's version when releasing later
@@ -69,7 +69,7 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   selects the DVB-C Annex A input using the RF frequency before adding the IF.
   Register `0x05` bits 6:5 use `0x60` below 358 MHz and `0x00` at or above
   358 MHz. Panasonic, the primary frontend and terrestrial tuning keep their
-  existing input settings. Use `dvb-usb-rtl28xxu` 1.0.8 with this tuner.
+  existing input settings. Use `dvb-usb-rtl28xxu` 1.0.9 with this tuner.
 
 - The same Sony DVB-C pairing uses a dedicated filter gain, loop-through,
   pre-detection and AGC configuration. The tuner measures its internal
@@ -173,7 +173,12 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   a frontend pointer that may already be detached, and publishes tuner state
   only after setup succeeds.
 
-### `dvb-core` 1.0.0
+### `dvb-core` 1.0.1
+
+- Preserves a demodulator resume error when tuner initialization succeeds.
+  The USB v2 retry path serializes frontend recovery with tuning and requests
+  a fresh tune after successful recovery. Install this core with `dvb_usb_v2`
+  2.0.3 on kernels with modular DVB core.
 
 - Wakes blocked demux and DVR readers during device removal and returns
   `-ENODEV` instead of leaving them asleep.
@@ -199,7 +204,24 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Exposes early frontend cleanup for bridge drivers, clears detached frontend
   pointers, and preserves the original error while reporting rollback errors.
 
-### `dvb_usb_v2` 2.0.1
+### `dvb_usb_v2` 2.0.3
+
+- Discards failed bulk transfers. A completion or resubmission error schedules
+  one restart for the endpoint after an initial 100 ms. Repeated stalls back
+  off until data arrives. The worker drains the queue,
+  clears the endpoint halt and resubmits all transfers. Failed restarts back
+  off from 500 ms to 8 seconds. Completion and restart logs are rate limited.
+  Restart failures identify the failed operation and retry delay. Resume
+  errors include the adapter, frontend, failed stage and active feed count.
+- Cancellation and device removal do not trigger recovery. Last-feed stop,
+  suspend and disconnect drain pending work. Resume restarts active feeds only.
+  Isochronous transfers retain their per-request retry path.
+- If resume fails with active feeds, the bridge retries after 250 ms and
+  doubles the delay up to 8 seconds. Frontend retries reuse the existing
+  power reference. USB submission and stream-start retries preserve feed
+  counts. A failed stream start stops the bridge and drains submitted
+  transfers before retrying. Repeated retry warnings are limited to one
+  every 30 seconds. A single message reports successful restart.
 
 - Initializes remote-control delayed work before any early return so cleanup
   can always cancel it safely.
@@ -217,7 +239,23 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Rounds bulk receive buffers upward to complete 512-byte USB packets. This
   prevents a final packet from overflowing the old 39,480-byte allocation.
 
-### `dvb-usb-rtl28xxu` 1.0.8
+### `dvb-usb-rtl28xxu` 1.0.9
+
+- Install with `dvb_usb_v2` 2.0.3. When the R828D and CXD2837ER acquire
+  or regain lock, the bridge checks the RTL2832U slave transport route.
+  It restores changed register fields and checks the result, preserving PID
+  filter controls and tables.
+- During normal locked reception with an unfiltered feed, three seconds
+  without MPEG-TS sync triggers a warning and another route check. Persistent
+  silence repeats the check every three seconds and the warning at most every
+  30 seconds. A single message reports when sync returns.
+  Silence alone does not reset the tuner, demodulator or USB pipe.
+- The optional module parameter `large_bulk=1` selects three 24,064-byte
+  buffers for both frontends on high-speed R828D/CXD2837ER devices. Each
+  buffer holds 128 TS packets or 47 USB packets. This increases queued
+  capacity from 24,576 to 72,192 bytes and can increase delivery latency.
+  The default remains six 4,096-byte buffers. Panasonic devices keep the
+  default size and skip the Sony route checks.
 
 - Enables tuner recovery only for the CXD2837ER and R828D pairing.
   Load this bridge together with `cxd2841er` 1.1.20 to enable it.
@@ -499,7 +537,10 @@ and `make uninstall`.
 It requires every overridden driver to be configured as a module. When
 `CONFIG_DVB_CORE=m`, all eleven modules are built. When `CONFIG_DVB_CORE=y`, the
 built-in core cannot be replaced, so the build warns, skips `dvb-core`, and
-builds the other ten modules; the core removal fixes are then absent.
+builds the other ten modules. The core removal fixes are then absent.
+USB v2 uses the built-in frontend thread for reinitialization in that case.
+The stock interface cannot confirm tuner initialization or force a fresh
+retune after that asynchronous retry.
 
 `build.sh` builds in parallel, gets the install/remove set from `module-names`,
 and validates every output file and its kernel release before copying anything.
@@ -528,7 +569,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.8`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.10`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -547,7 +588,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.8 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.10 --all
 ```
 
 ## Verify
