@@ -664,6 +664,20 @@ the sources and rebuild the selected kernel's modules. Use
 `make dkms KERNELRELEASE=<release>` to select another installed kernel;
 `KDIR=/path/to/headers` also works.
 
+After DKMS reports the selected kernel's new version as installed, the
+installer removes older `linux-dvb-drivers-fixes` registrations that are
+only added or built. It keeps any version still installed on another kernel
+or architecture, along with its sources. To upgrade a second kernel, run
+`make dkms KERNELRELEASE=<release>` for that kernel too. The next successful
+install cleans up versions that no kernel uses anymore.
+
+Cleanup also checks for leftover source copies under `/usr/src` (or
+`DKMS_SOURCE_TREE`). It only deletes older, unregistered directories with
+matching package metadata and the expected installer layout. Symlinks,
+directories with extra top-level files, and versions with unrecognized
+DKMS status are left alone. A failed build or unconfirmed install skips
+cleanup. If removal fails, resolve the DKMS error and rerun `make dkms`.
+
 DKMS handles automatic rebuilds for later kernel updates. The same driver
 configuration requirements, built-in DVB-core exception, and automatic LLVM
 detection apply. Reload the drivers or reboot to use the installed modules.

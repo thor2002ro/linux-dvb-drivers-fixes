@@ -58,26 +58,8 @@ install uninstall:
 firmware-install:
 	INSTALL_MOD_PATH="$(INSTALL_MOD_PATH)" ./firmware/install.sh "$(KERNELRELEASE)"
 
-dkms: SHELL := /bin/bash
 dkms: check-config
-	@command -v dkms >/dev/null || { echo "Install DKMS first." >&2; exit 1; }
-	@./firmware/install.sh --check
-	@set -e; \
-	kernelver="$(KERNELRELEASE)"; kernel_source_dir="$$(cd "$(KDIR)" && pwd -P)"; \
-	source ./dkms.conf; \
-	sudo_cmd=; [ "$$(id -u)" = 0 ] || sudo_cmd=sudo; \
-	source_dir="$(DKMS_SOURCE_TREE)/$$PACKAGE_NAME-$$PACKAGE_VERSION"; \
-	dkms_args=(-m "$$PACKAGE_NAME" -v "$$PACKAGE_VERSION" --sourcetree "$(DKMS_SOURCE_TREE)"); \
-	kernel_args=(-k "$$kernelver" --kernelsourcedir "$$kernel_source_dir"); \
-	$$sudo_cmd install -d "$$source_dir"; \
-	$$sudo_cmd cp -a Makefile dkms.conf firmware upstream "$$source_dir/"; \
-	$$sudo_cmd make -C "$$source_dir" clean; \
-	status=$$(dkms status "$${dkms_args[@]}"); \
-	if [ -z "$$status" ]; then \
-		$$sudo_cmd dkms add "$${dkms_args[@]}" "$${kernel_args[@]}"; \
-	fi; \
-	$$sudo_cmd dkms build "$${dkms_args[@]}" "$${kernel_args[@]}" --force; \
-	$$sudo_cmd dkms install "$${dkms_args[@]}" "$${kernel_args[@]}" --force
+	@bash dkms-install.sh "$(KERNELRELEASE)" "$(KDIR)" "$(DKMS_SOURCE_TREE)"
 
 clean:
 	find "$(MODULE_SRC)" -type f \( -name '*.o' -o -name '*.ko' \
