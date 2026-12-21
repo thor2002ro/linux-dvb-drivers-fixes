@@ -90,6 +90,7 @@ struct cxd2841er_priv {
 	unsigned long		recovery_after;
 	bool			channel_was_locked;
 	u8			soft_failures;
+	bool			gpio_reset_unlocked;
 	unsigned long		gpio_after;
 };
 
@@ -6065,6 +6066,7 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 			priv->failed_delsys == p->delivery_system &&
 			time_before(jiffies, priv->recovery_after);
 	bool reset_attempted = false;
+	bool gpio_reset = false;
 	bool demod_only = priv->retry_demod_only;
 	const char *gpio_action = NULL;
 	u32 frequency = p->frequency;
@@ -6119,9 +6121,12 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 		    !time_before(jiffies, priv->gpio_after)) {
 			stage = "GPIO0 reset";
 			ret = fe->callback(priv->i2c, DVB_FRONTEND_COMPONENT_DEMOD,
-					   CXD2841ER_GPIO_RESET, 0);
+					   CXD2841ER_GPIO_RESET,
+					   priv->gpio_reset_unlocked);
 			if (ret != -EBUSY) {
 				gpio_action = "reset";
+				gpio_reset = true;
+				priv->gpio_reset_unlocked = false;
 				priv->soft_failures = 0;
 				priv->gpio_after = jiffies + 300 * HZ;
 			}
@@ -6247,6 +6252,7 @@ out:
 		/* Compare the normalized bandwidth and the original RF frequency. */
 		if (!cxd2841er_same_tune(priv, p, frequency)) {
 			priv->channel_was_locked = false;
+			priv->gpio_reset_unlocked = false;
 			priv->soft_failures = 0;
 		}
 		priv->retry_frequency = frequency;
@@ -6260,6 +6266,7 @@ out:
 	}
 	if (*status & FE_HAS_LOCK) {
 		priv->channel_was_locked = true;
+		priv->gpio_reset_unlocked = false;
 		priv->soft_failures = 0;
 		if (priv->failed_frequency == priv->retry_frequency &&
 		    priv->failed_delsys == priv->retry_delsys)
@@ -6292,6 +6299,8 @@ out:
 				ret = check;
 			}
 		}
+		if (gpio_reset && !ret)
+			priv->gpio_reset_unlocked = true;
 		if (ret)
 			priv->soft_failures = 0;
 		else if (!gpio_action && priv->channel_was_locked &&

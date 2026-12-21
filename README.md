@@ -11,8 +11,8 @@ All eleven custom modules expose a version through their module metadata:
 
 | Module | Version |
 | --- | --- |
-| `cxd2841er` | 1.1.20 |
-| `r820t` | 1.0.8 |
+| `cxd2841er` | 1.1.21 |
+| `r820t` | 1.0.9 |
 | `mn88472` | 1.0.2 |
 | `mn88473` | 1.0.6 |
 | `rtl2832` | 1.0.0 |
@@ -21,7 +21,7 @@ All eleven custom modules expose a version through their module metadata:
 | `dvb-usb` | 1.0.5 |
 | `dvb_usb_v2` | 2.0.3 |
 | `dvb-usb-dib0700` | 1.0.3 |
-| `dvb-usb-rtl28xxu` | 1.0.9 |
+| `dvb-usb-rtl28xxu` | 1.0.10 |
 
 `CXD2841ER_VERSION` in `cxd2841er_priv.h` is used by both the module metadata and
 the attachment log. Bump the affected module's version when releasing later
@@ -41,12 +41,12 @@ disk does not replace a copy that is already loaded. A successful attachment
 also logs a line like:
 
 ```text
-cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
+cxd2841er v1.1.21: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 ```
 
 ## Module changes
 
-### `cxd2841er` 1.1.20
+### `cxd2841er` 1.1.21
 
 - Waits 15–20 ms after the Sony software reset, verifies that TS output was
   enabled, and returns failed bank, reset, TS, tuner, gate and IF operations.
@@ -63,13 +63,13 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   enabled by default, while block errors (`4`), bit errors (`8`) and detected
   DVB-C QAM (`16`) remain optional.
 
-### `r820t` 1.0.8
+### `r820t` 1.0.9
 
 - On RTL2832U adapters with an R828D and Sony CXD2837ER, frontend 1
   selects the DVB-C Annex A input using the RF frequency before adding the IF.
   Register `0x05` bits 6:5 use `0x60` below 358 MHz and `0x00` at or above
   358 MHz. Panasonic, the primary frontend and terrestrial tuning keep their
-  existing input settings. Use `dvb-usb-rtl28xxu` 1.0.9 with this tuner.
+  existing input settings. Use `dvb-usb-rtl28xxu` 1.0.10 with this tuner.
 
 - The same Sony DVB-C pairing uses a dedicated filter gain, loop-through,
   pre-detection and AGC configuration. The tuner measures its internal
@@ -239,7 +239,7 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Rounds bulk receive buffers upward to complete 512-byte USB packets. This
   prevents a final packet from overflowing the old 39,480-byte allocation.
 
-### `dvb-usb-rtl28xxu` 1.0.9
+### `dvb-usb-rtl28xxu` 1.0.10
 
 - Install with `dvb_usb_v2` 2.0.3. When the R828D and CXD2837ER acquire
   or regain lock, the bridge checks the RTL2832U slave transport route.
@@ -258,7 +258,7 @@ cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   default size and skip the Sony route checks.
 
 - Enables tuner recovery only for the CXD2837ER and R828D pairing.
-  Load this bridge together with `cxd2841er` 1.1.20 to enable it.
+  Load this bridge together with `cxd2841er` 1.1.21 to enable it.
 
 - Treats an incomplete USB control transfer as `-EIO` rather than accepting it
   as a successful register operation.
@@ -335,6 +335,57 @@ to one per adapter every five minutes, including failed pulses. Active
 feeds, power transitions or a busy bridge skip both verification and reset. Software
 recovery remains available, so applications that keep feeds open may
 never trigger a hardware reset. Runtime GPIO0 behavior is experimental.
+
+## R828D GPIO4 diagnostics and power control
+
+Use the matching bridge, tuner and Sony modules from this release. Both
+options default to on and apply to all matching adapters. The initial
+tuner probe is unchanged. GPIO4 wiring varies by board. Register readback
+cannot confirm that the tuner supply actually switched.
+
+To see the GPIO4 state at the next frontend power-up and after failed
+Sony software recovery, enable dynamic debug before reproducing the issue.
+
+```sh
+printf '%s\n' 'module dvb_usb_rtl28xxu format "R828D GPIO4" +p' \
+  'module r820t format "R828D GPIO4" +p' | sudo tee /proc/dynamic_debug/control >/dev/null
+sudo dmesg -w
+```
+
+For an actively driven, enabled tuner expect `val=0 dir=0 en=1`. The
+values are the individual bit 4 fields. Replace `+p` with `-p` to stop
+tracing. Cycle results and failures are rate-limited and visible without
+dynamic debug.
+
+To disable both options, add this line to `/etc/modprobe.d/rtl28xxu.conf`
+and reboot. Remove it and reboot to restore the defaults.
+
+```text
+options dvb_usb_rtl28xxu r828d_gpio4_cycle=0 r828d_gpio4_power=0
+```
+
+**Sony timeout recovery** requires both `r828d_gpio4_cycle=1` and
+`cxd2837er_gpio_reset=1`. The first eligible GPIO0 reset
+runs normally. If it completes without error but fails to lock, the next
+eligible reset on the same channel also cycles GPIO4. This requires three
+more failed software recoveries and the five-minute reset cooldown. A
+lock or channel change cancels escalation. Active feeds block the cycle.
+
+The bridge puts the tuner in standby, drives GPIO4 high for 100 ms and
+low for 50 ms, then resets GPIO0. These timings are experimental. It
+checks output, direction and enable after each change and retries a failed
+wake once. After a cycle, that adapter keeps driving GPIO4 across normal
+power transitions. Panasonic never uses this timeout path.
+
+**Normal power transitions** use `r828d_gpio4_power=1` on R828D adapters
+with Sony CXD2837ER or Panasonic MN88472/MN88473. The bridge explicitly
+drives and verifies GPIO4 low at activation and high at
+shutdown. Panasonic firmware loading and demodulator recovery are unchanged.
+After either option switches the tuner off, the next initialization checks
+the raw R828D ID `0x69`, repeats crystal calibration and repeats image
+rejection calibration unless `no_imr_cal=1`. The next tune recalibrates the
+filter. Both frontends share this state. A failed wake or ID check leaves
+recalibration pending.
 
 ## Sony and R820T debug logs
 
@@ -569,7 +620,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.10`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.11`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -588,7 +639,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.10 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.11 --all
 ```
 
 ## Verify

@@ -26,6 +26,7 @@ struct r820t_config {
 	unsigned max_i2c_msg_len;
 	bool use_diplexer;
 	bool use_predetect;
+	u16 power_seq; /* Bridge increments before removing R828D power. */
 };
 
 #if IS_REACHABLE(CONFIG_MEDIA_TUNER_R820T)

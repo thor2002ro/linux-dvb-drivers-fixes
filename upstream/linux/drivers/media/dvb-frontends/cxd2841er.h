@@ -26,7 +26,7 @@
 #define CXD2841ER_RESET_TUNER	256	/* bit 8 */
 
 /* DVB_FRONTEND_COMPONENT_DEMOD callback command */
-#define CXD2841ER_GPIO_RESET 1
+#define CXD2841ER_GPIO_RESET 1 /* arg: previous reset left this channel unlocked */
 #define CXD2841ER_GPIO_VERIFY 2
 /* GPIO_VERIFY returns zero if unchanged, errno before repair, or a repair result. */
 #define CXD2841ER_GPIO_RESTORED 1

@@ -86,6 +86,7 @@ struct r820t_priv {
 	bool				imr_done;
 	bool				has_lock;
 	bool				init_done;
+	u16				power_seq;
 	struct r820t_sect_type		imr_data[NUM_IMR];
 
 	/* Store current mode */
@@ -2314,12 +2315,39 @@ static int r820t_gpio(struct r820t_priv *priv, bool enable)
  * All driver locks and i2c control are only in this part of the code
  */
 
+static bool r828d_power_changed(struct r820t_priv *priv)
+{
+	return priv->cfg->rafael_chip == CHIP_R828D &&
+	       priv->power_seq != READ_ONCE(priv->cfg->power_seq);
+}
+
 /* Caller holds the tuner lock and has opened the I2C gate. */
 static int r820t_init_regs(struct r820t_priv *priv)
 {
+	u16 power_seq = READ_ONCE(priv->cfg->power_seq);
 	int rc;
 
 	priv->type = -1;
+	if (r828d_power_changed(priv)) {
+		u8 id;
+
+		priv->init_done = false;
+		priv->imr_done = false;
+		priv->has_lock = false;
+		rc = r820t_read(priv, 0, &id, 1);
+		if (rc)
+			return rc;
+		/* r820t_read reverses each byte, including the raw ID. */
+		if (id != bitrev8(0x69)) {
+			dev_warn_ratelimited(&priv->i2c_props.adap->dev,
+				"R828D unexpected ID after GPIO4 wake: 0x%02x\n",
+				bitrev8(id));
+			return -ENODEV;
+		}
+		dev_dbg_ratelimited(&priv->i2c_props.adap->dev,
+			"R828D GPIO4 wake: recalibrating crystal and filter, IMR=%d\n",
+			!no_imr_cal);
+	}
 	rc = r820t_imr_callibrate(priv);
 	if (rc)
 		return rc;
@@ -2327,6 +2355,8 @@ static int r820t_init_regs(struct r820t_priv *priv)
 	rc = r820t_write(priv, 0x05, r820t_init_array, sizeof(r820t_init_array));
 	if (rc < 0)
 		priv->init_done = false;
+	else
+		priv->power_seq = power_seq;
 	return rc;
 }
 
@@ -2379,7 +2409,7 @@ static int r820t_sleep(struct dvb_frontend *fe)
 	}
 
 	priv->has_lock = false;
-	rc = r820t_standby(priv);
+	rc = r828d_power_changed(priv) ? 0 : r820t_standby(priv);
 
 	if (fe->ops.i2c_gate_ctrl) {
 		gate_rc = fe->ops.i2c_gate_ctrl(fe, 0);
@@ -2421,8 +2451,10 @@ static int r820t_set_analog_freq(struct dvb_frontend *fe,
 			goto unlock;
 	}
 
-	rc = generic_set_freq(fe, 62500l * p->frequency, bw,
-			      V4L2_TUNER_ANALOG_TV, p->std, SYS_UNDEFINED);
+	rc = r828d_power_changed(priv) ? r820t_init_regs(priv) : 0;
+	if (!rc)
+		rc = generic_set_freq(fe, 62500l * p->frequency, bw,
+				      V4L2_TUNER_ANALOG_TV, p->std, SYS_UNDEFINED);
 
 	if (fe->ops.i2c_gate_ctrl) {
 		gate_rc = fe->ops.i2c_gate_ctrl(fe, 0);
@@ -2455,7 +2487,8 @@ static int r820t_set_params(struct dvb_frontend *fe)
 	}
 
 	/* A failed recovery wake can leave the R828D only partly programmed. */
-	if (priv->cfg->rafael_chip == CHIP_R828D && !priv->init_done) {
+	if (priv->cfg->rafael_chip == CHIP_R828D &&
+	    (!priv->init_done || r828d_power_changed(priv))) {
 		rc = r820t_init_regs(priv);
 		if (rc < 0)
 			goto close_gate;
@@ -2652,7 +2685,7 @@ err_no_gate:
 }
 EXPORT_SYMBOL_GPL(r820t_attach);
 
-MODULE_VERSION("1.0.8");
+MODULE_VERSION("1.0.9");
 MODULE_DESCRIPTION("Rafael Micro r820t silicon tuner driver");
 MODULE_AUTHOR("Mauro Carvalho Chehab");
 MODULE_LICENSE("GPL v2");

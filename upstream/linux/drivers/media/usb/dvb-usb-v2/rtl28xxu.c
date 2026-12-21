@@ -10,6 +10,14 @@
 #include "rtl28xxu.h"
 #include <linux/regmap.h>
 
+static bool r828d_gpio4_cycle = true;
+module_param(r828d_gpio4_cycle, bool, 0444);
+MODULE_PARM_DESC(r828d_gpio4_cycle, "Cycle R828D GPIO4 after unsuccessful CXD2837ER reset (default on)");
+
+static bool r828d_gpio4_power = true;
+module_param(r828d_gpio4_power, bool, 0444);
+MODULE_PARM_DESC(r828d_gpio4_power, "Drive GPIO4 on R828D Sony/Panasonic power transitions (default on)");
+
 static bool large_bulk;
 module_param(large_bulk, bool, 0444);
 MODULE_PARM_DESC(large_bulk, "Use three 24064-byte buffers on high-speed R828D/CXD2837ER devices");
@@ -389,21 +397,21 @@ err:
 	return ret;
 }
 
-static int rtl2832u_set_gpio0(struct dvb_usb_device *d, bool high)
+static int rtl2832u_set_gpio(struct dvb_usb_device *d, u8 mask, bool high)
 {
 	int ret;
 
-	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, high, 0x01);
+	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, high ? mask : 0, mask);
 	if (ret)
 		return ret;
-	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0, 0x01);
+	ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_DIR, 0, mask);
 	if (ret)
 		return ret;
-	return rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, 1, 0x01);
+	return rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_EN, mask, mask);
 }
 
-static int rtl2832u_read_gpio0(struct dvb_usb_device *d, u8 *val,
-				  u8 *dir, u8 *en)
+static int rtl2832u_read_gpio(struct dvb_usb_device *d, u8 *val,
+				 u8 *dir, u8 *en)
 {
 	int ret;
 
@@ -421,10 +429,10 @@ static int rtl2832u_restore_gpio0(struct dvb_usb_device *d)
 	u8 val, dir, en;
 	int ret;
 
-	ret = rtl2832u_set_gpio0(d, true);
+	ret = rtl2832u_set_gpio(d, 1, true);
 	if (!ret) {
 		msleep(10);
-		ret = rtl2832u_read_gpio0(d, &val, &dir, &en);
+		ret = rtl2832u_read_gpio(d, &val, &dir, &en);
 		if (!ret && (!(val & 1) || (dir & 1) || !(en & 1)))
 			ret = -EIO;
 	}
@@ -436,13 +444,13 @@ static int rtl2832u_reset_slave_demod(struct dvb_usb_device *d)
 	int ret, restore;
 
 	/* Keep GPIO0 actively driven through the entire high-low-high pulse. */
-	ret = rtl2832u_set_gpio0(d, true);
+	ret = rtl2832u_set_gpio(d, 1, true);
 	if (!ret) {
 		msleep(10);
-		ret = rtl2832u_set_gpio0(d, false);
+		ret = rtl2832u_set_gpio(d, 1, false);
 		msleep(10);
 	}
-	restore = rtl2832u_set_gpio0(d, true);
+	restore = rtl2832u_set_gpio(d, 1, true);
 	if (restore)
 		restore = rtl2832u_restore_gpio0(d);
 	else
@@ -992,17 +1000,64 @@ static int rtl2832u_frontend_callback(void *adapter_priv, int component,
 	return 0;
 }
 
+static int rtl2832u_gpio4_power(struct dvb_usb_device *d, bool on)
+{
+	struct rtl28xxu_dev *dev = d->priv;
+	u8 val, dir, en;
+	int ret;
+
+	/* Even a failed USB transfer may have switched the tuner off. */
+	if (!on) {
+		u16 next = dev->r828d_config.power_seq + 1;
+
+		WRITE_ONCE(dev->r828d_config.power_seq, next ? next : 1);
+	}
+	ret = rtl2832u_set_gpio(d, 0x10, !on);
+	if (!ret)
+		ret = rtl2832u_read_gpio(d, &val, &dir, &en);
+	if (!ret)
+		dev_dbg_ratelimited(&d->intf->dev,
+			"R828D GPIO4 on=%d val=%d dir=%d en=%d\n",
+			on, !!(val & 0x10), !!(dir & 0x10), !!(en & 0x10));
+	if (!ret && (!!(val & 0x10) == on || (dir & 0x10) || !(en & 0x10)))
+		ret = -EIO;
+	if (ret)
+		dev_warn_ratelimited(&d->intf->dev,
+			"R828D GPIO4 power on=%d failed: error=%d\n", on, ret);
+	return ret;
+}
+
+static int rtl2832u_gpio4_cycle(struct dvb_usb_device *d)
+{
+	int ret, wake;
+
+	ret = rtl2832u_gpio4_power(d, false);
+	if (!ret)
+		msleep(100);
+	/* Always attempt to release the pin, including partial shutdowns. */
+	wake = rtl2832u_gpio4_power(d, true);
+	if (wake)
+		wake = rtl2832u_gpio4_power(d, true);
+	msleep(50);
+	dev_info_ratelimited(&d->intf->dev,
+		"R828D GPIO4 cycle: off_error=%d wake_error=%d\n", ret, wake);
+	return wake ? wake : ret;
+}
+
 static int rtl2832u_cxd_gpio_verify(struct dvb_usb_device *d)
 {
 	u8 val, dir, en;
 	int ret;
 
-	ret = rtl2832u_read_gpio0(d, &val, &dir, &en);
+	ret = rtl2832u_read_gpio(d, &val, &dir, &en);
 	if (ret) {
 		dev_warn_ratelimited(&d->intf->dev,
 			"cxd2841er GPIO0 read failed: error=%d\n", ret);
 		return ret;
 	}
+	dev_dbg_ratelimited(&d->intf->dev,
+		"R828D GPIO4 after recovery: val=%d dir=%d en=%d\n",
+		!!(val & 0x10), !!(dir & 0x10), !!(en & 0x10));
 	if ((val & 1) && !(dir & 1) && (en & 1))
 		return 0;
 
@@ -1023,6 +1078,7 @@ static int rtl2832u_cxd_callback(void *adapter_priv, int component, int cmd, int
 	struct dvb_usb_device *d;
 	struct dvb_usb_adapter *adap;
 	struct rtl28xxu_dev *dev;
+	bool cycle = cmd == CXD2841ER_GPIO_RESET && arg && r828d_gpio4_cycle;
 	int ret = -EBUSY;
 
 	if (component != DVB_FRONTEND_COMPONENT_DEMOD ||
@@ -1046,14 +1102,36 @@ static int rtl2832u_cxd_callback(void *adapter_priv, int component, int cmd, int
 	    adap->active_fe != 1 || adap->suspend_resume_active ||
 	    test_bit(ADAP_INIT, &adap->state_bits) ||
 	    test_bit(ADAP_SLEEP, &adap->state_bits) ||
-	    test_bit(ADAP_STREAMING, &adap->state_bits) ||
-	    !mutex_trylock(&d->i2c_mutex))
+	    test_bit(ADAP_STREAMING, &adap->state_bits))
 		goto unlock_demux;
 
-	if (cmd == CXD2841ER_GPIO_VERIFY)
+	if (cycle) {
+		struct dvb_frontend *fe = adap->fe[1];
+
+		/* Standby uses the bridge I2C mutex itself. */
+		if (!fe || !fe->ops.tuner_ops.sleep || !fe->ops.tuner_ops.init) {
+			ret = -EOPNOTSUPP;
+			goto unlock_demux;
+		}
+		ret = fe->ops.tuner_ops.sleep(fe);
+		if (ret) {
+			/* A failed standby may have already stopped the tuner. */
+			fe->ops.tuner_ops.init(fe);
+			goto unlock_demux;
+		}
+	}
+	if (!mutex_trylock(&d->i2c_mutex)) {
+		ret = -EBUSY;
+		goto unlock_demux;
+	}
+
+	if (cmd == CXD2841ER_GPIO_VERIFY) {
 		ret = rtl2832u_cxd_gpio_verify(d);
-	else
-		ret = rtl2832u_reset_slave_demod(d);
+	} else {
+		ret = cycle ? rtl2832u_gpio4_cycle(d) : 0;
+		if (!ret)
+			ret = rtl2832u_reset_slave_demod(d);
+	}
 	/* Reserve -EBUSY for an operation skipped before touching GPIO0. */
 	if (ret == -EBUSY)
 		ret = -EIO;
@@ -1807,15 +1885,30 @@ err:
 
 static int rtl2832u_power_ctrl(struct dvb_usb_device *d, int onoff)
 {
+	struct rtl28xxu_dev *dev = d->priv;
+	bool sony = dev->slave_demod == SLAVE_DEMOD_CXD2837ER;
+	bool paired = dev->tuner == TUNER_RTL2832_R828D &&
+		(sony || dev->slave_demod == SLAVE_DEMOD_MN88472 ||
+		 dev->slave_demod == SLAVE_DEMOD_MN88473);
+	/* A previous cycle can leave GPIO4 actively driven across closes. */
+	bool drive = paired && (r828d_gpio4_power ||
+				(sony && r828d_gpio4_cycle && dev->r828d_config.power_seq));
 	int ret;
 
 	dev_dbg(&d->intf->dev, "onoff=%d\n", onoff);
 
 	if (onoff) {
 		/* GPIO3=1, GPIO4=0 */
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x08, 0x18);
+		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x08,
+					    drive ? 0x08 : 0x18);
 		if (ret)
 			goto err;
+
+		if (drive) {
+			ret = rtl2832u_gpio4_power(d, true);
+			if (ret)
+				goto err;
+		}
 
 		/* suspend? */
 		ret = rtl28xxu_wr_reg_mask(d, SYS_DEMOD_CTL1, 0x00, 0x10);
@@ -1840,9 +1933,21 @@ static int rtl2832u_power_ctrl(struct dvb_usb_device *d, int onoff)
 		ret = usb_clear_halt(d->udev, usb_rcvbulkpipe(d->udev, 0x81));
 		if (ret)
 			goto err;
+		if (paired && !drive) {
+			u8 val, dir, en;
+
+			if (rtl2832u_read_gpio(d, &val, &dir, &en))
+				dev_dbg_ratelimited(&d->intf->dev,
+					"R828D GPIO4 active read failed\n");
+			else
+				dev_dbg_ratelimited(&d->intf->dev,
+					"R828D GPIO4 active: val=%d dir=%d en=%d\n",
+					!!(val & 0x10), !!(dir & 0x10), !!(en & 0x10));
+		}
 	} else {
 		/* GPIO4=1 */
-		ret = rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x10, 0x10);
+		ret = drive ? rtl2832u_gpio4_power(d, false) :
+			rtl28xxu_wr_reg_mask(d, SYS_GPIO_OUT_VAL, 0x10, 0x10);
 		if (ret)
 			goto err;
 
@@ -2277,7 +2382,7 @@ static struct usb_driver rtl28xxu_usb_driver = {
 
 module_usb_driver(rtl28xxu_usb_driver);
 
-MODULE_VERSION("1.0.9");
+MODULE_VERSION("1.0.10");
 MODULE_DESCRIPTION("Realtek RTL28xxU DVB USB driver");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_AUTHOR("Thomas Mair <thomas.mair86@googlemail.com>");
