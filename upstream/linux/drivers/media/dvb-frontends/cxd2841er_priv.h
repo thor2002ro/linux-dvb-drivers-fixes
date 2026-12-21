@@ -32,7 +32,7 @@
 #define CXD2841ER_STATS_ALL		0x1f
 
 /* Version this out-of-tree driver separately from the Linux kernel. */
-#define CXD2841ER_VERSION "1.1.19"
+#define CXD2841ER_VERSION "1.1.20"
 
 #define MAX_WRITE_REGSIZE	16
 #define LOG2_E_100X 144

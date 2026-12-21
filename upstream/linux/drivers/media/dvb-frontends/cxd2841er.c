@@ -83,7 +83,8 @@ struct cxd2841er_priv {
 	u32			retry_modulation;
 	u32			retry_inversion;
 	u32			retry_fec;
-	bool			cable_acquired;
+	bool			retry_demod_only;
+	u8			cable_status;
 	u32			failed_frequency;
 	u32			failed_delsys;
 	unsigned long		recovery_after;
@@ -1828,8 +1829,8 @@ static int cxd2841er_read_status_c(struct cxd2841er_priv *priv, u8 *tslock)
 	ret = cxd2841er_read_reg(priv, I2C_SLVT, CXD2841ER_REG_DVBC_ACQUISITION_LOCK, &data);
 	if (ret)
 		return ret;
-	priv->cable_acquired = data & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT;
-	if (!priv->cable_acquired) {
+	priv->cable_status = data;
+	if (!(data & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT)) {
 		*tslock = 0;
 	} else {
 		ret = cxd2841er_read_reg(priv, I2C_SLVT, CXD2841ER_REG_DVBC_TS_LOCK, &data);
@@ -5936,11 +5937,15 @@ static int cxd2841er_set_frontend_tc(struct dvb_frontend *fe)
 	}
 	if (!(status & FE_HAS_LOCK)) {
 		const char *stage = "demod lock wait expired";
+		char cable_stage[64];
 
-		if (priv->system == SYS_DVBC_ANNEX_A)
-			stage = priv->cable_acquired ?
-				"demod lock wait expired (no TS lock)" :
-				"demod lock wait expired (no acquisition)";
+		if (priv->system == SYS_DVBC_ANNEX_A) {
+			snprintf(cable_stage, sizeof(cable_stage),
+				 "demod lock wait expired (%s) reg88=0x%02x",
+				 priv->cable_status & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT ?
+				 "no TS lock" : "no acquisition", priv->cable_status);
+			stage = cable_stage;
+		}
 		cxd2841er_warn_tune(priv, stage, -ETIMEDOUT);
 	}
 done:
@@ -6021,6 +6026,28 @@ static bool cxd2841er_same_tune(const struct cxd2841er_priv *priv,
 	       priv->retry_fec == p->fec_inner;
 }
 
+/* Keep the R828D PLL and filter calibration intact on the first attempt. */
+static int cxd2841er_restart_cable(struct dvb_frontend *fe, enum fe_status *status)
+{
+	struct cxd2841er_priv *priv = fe->demodulator_priv;
+	int ret, elapsed;
+
+	ret = cxd2841er_retune_active(priv, &fe->dtv_property_cache);
+	if (ret)
+		return ret;
+	ret = cxd2841er_tune_done(priv);
+	if (ret)
+		return ret;
+
+	for (elapsed = 0; elapsed < 1000; elapsed += 20) {
+		msleep(20);
+		ret = cxd2841er_read_status_tc(fe, status);
+		if (ret || (*status & FE_HAS_LOCK))
+			return ret;
+	}
+	return 0;
+}
+
 static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 			     bool re_tune,
 			     unsigned int mode_flags,
@@ -6038,6 +6065,7 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 			priv->failed_delsys == p->delivery_system &&
 			time_before(jiffies, priv->recovery_after);
 	bool reset_attempted = false;
+	bool demod_only = priv->retry_demod_only;
 	const char *gpio_action = NULL;
 	u32 frequency = p->frequency;
 	const char *stage = "setup retry";
@@ -6046,6 +6074,7 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 	*delay = HZ / 5;
 	re_tune |= retry;
 	priv->retry_tune = false;
+	priv->retry_demod_only = false;
 
 	/* Userspace can stage new properties before issuing DTV_TUNE. */
 	if (retry && !cxd2841er_same_tune(priv, p, frequency))
@@ -6067,6 +6096,23 @@ static int cxd2841er_tune_tc(struct dvb_frontend *fe,
 		if (cooldown) {
 			stage = "reset cooldown";
 			goto out;
+		}
+		if (demod_only && priv->state == STATE_ACTIVE_TC &&
+		    priv->system == SYS_DVBC_ANNEX_A) {
+			u8 before = priv->cable_status;
+
+			stage = "DVB-C acquisition restart";
+			ret = cxd2841er_restart_cable(fe, status);
+			dev_dbg_ratelimited(&priv->i2c->dev,
+				"cxd2841er recovery frequency=%u Hz stage=%s reg88_before=0x%02x reg88_last=0x%02x lock=%d error=%d\n",
+				frequency, stage, before, priv->cable_status,
+				!!(*status & FE_HAS_LOCK), ret);
+			if (!ret && (*status & FE_HAS_LOCK))
+				goto out;
+			if (ret && !cxd2841er_retryable_tune_error(ret)) {
+				priv->tune_error = ret;
+				goto error;
+			}
 		}
 		reset_attempted = true;
 		if (priv->soft_failures >= 3 && gpio_enabled &&
@@ -6180,6 +6226,10 @@ reinit:
 		goto status_error;
 	if (re_tune && !oneshot && !(priv->flags & CXD2841ER_NO_WAIT_LOCK) &&
 	    !(*status & FE_HAS_LOCK)) {
+		/* A failed carrier correction needs the original RF frequency back. */
+		priv->retry_demod_only = allow_retry && p->frequency == frequency &&
+			p->delivery_system == SYS_DVBC_ANNEX_A &&
+			(priv->flags & CXD2841ER_RESET_TUNER);
 		p->frequency = frequency;
 		priv->retry_tune = allow_retry;
 	}
@@ -6261,7 +6311,7 @@ out:
 			priv->i2c_addr_slvt, p->delivery_system, frequency,
 			stage, *status, !!(*status & FE_HAS_LOCK),
 			!ret && priv->system == SYS_DVBC_ANNEX_A ?
-			priv->cable_acquired : -1, ret);
+			!!(priv->cable_status & CXD2841ER_DVBC_ACQUISITION_LOCK_BIT) : -1, ret);
 	return ret;
 }
 

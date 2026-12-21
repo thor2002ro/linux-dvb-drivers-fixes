@@ -1462,16 +1462,20 @@ static int rtl2832u_tuner_attach(struct dvb_usb_adapter *adap)
 				adap->fe[0]->ops.tuner_ops.get_rf_strength;
 		break;
 	case TUNER_RTL2832_R828D:
+		/* Both frontends share the configuration from the first attach. */
+		dev->r828d_config = rtl2832u_r828d_config;
+		dev->r828d_config.use_diplexer =
+			dev->slave_demod == SLAVE_DEMOD_CXD2837ER;
 		fe = dvb_attach(r820t_attach, adap->fe[0],
 				dev->demod_i2c_adapter,
-				&rtl2832u_r828d_config);
+				&dev->r828d_config);
 		adap->fe[0]->ops.read_signal_strength =
 				adap->fe[0]->ops.tuner_ops.get_rf_strength;
 
 		if (adap->fe[1]) {
 			fe = dvb_attach(r820t_attach, adap->fe[1],
 					dev->demod_i2c_adapter,
-					&rtl2832u_r828d_config);
+					&dev->r828d_config);
 			adap->fe[1]->ops.read_signal_strength =
 					adap->fe[1]->ops.tuner_ops.get_rf_strength;
 		}
@@ -2163,7 +2167,7 @@ static struct usb_driver rtl28xxu_usb_driver = {
 
 module_usb_driver(rtl28xxu_usb_driver);
 
-MODULE_VERSION("1.0.7");
+MODULE_VERSION("1.0.8");
 MODULE_DESCRIPTION("Realtek RTL28xxU DVB USB driver");
 MODULE_AUTHOR("Antti Palosaari <crope@iki.fi>");
 MODULE_AUTHOR("Thomas Mair <thomas.mair86@googlemail.com>");

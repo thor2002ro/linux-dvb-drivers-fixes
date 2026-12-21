@@ -11,8 +11,8 @@ All eleven custom modules expose a version through their module metadata:
 
 | Module | Version |
 | --- | --- |
-| `cxd2841er` | 1.1.19 |
-| `r820t` | 1.0.6 |
+| `cxd2841er` | 1.1.20 |
+| `r820t` | 1.0.8 |
 | `mn88472` | 1.0.2 |
 | `mn88473` | 1.0.6 |
 | `rtl2832` | 1.0.0 |
@@ -21,7 +21,7 @@ All eleven custom modules expose a version through their module metadata:
 | `dvb-usb` | 1.0.5 |
 | `dvb_usb_v2` | 2.0.1 |
 | `dvb-usb-dib0700` | 1.0.3 |
-| `dvb-usb-rtl28xxu` | 1.0.7 |
+| `dvb-usb-rtl28xxu` | 1.0.8 |
 
 `CXD2841ER_VERSION` in `cxd2841er_priv.h` is used by both the module metadata and
 the attachment log. Bump the affected module's version when releasing later
@@ -41,12 +41,12 @@ disk does not replace a copy that is already loaded. A successful attachment
 also logs a line like:
 
 ```text
-cxd2841er v1.1.19: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
+cxd2841er v1.1.20: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 ```
 
 ## Module changes
 
-### `cxd2841er` 1.1.19
+### `cxd2841er` 1.1.20
 
 - Waits 15–20 ms after the Sony software reset, verifies that TS output was
   enabled, and returns failed bank, reset, TS, tuner, gate and IF operations.
@@ -63,9 +63,25 @@ cxd2841er v1.1.19: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
   enabled by default, while block errors (`4`), bit errors (`8`) and detected
   DVB-C QAM (`16`) remain optional.
 
-### `r820t` 1.0.6
+### `r820t` 1.0.8
 
-- If both R828D calibration attempts return code 0 or 15, warns and uses
+- On RTL2832U adapters with an R828D and Sony CXD2837ER, frontend 1
+  selects the DVB-C Annex A input using the RF frequency before adding the IF.
+  Register `0x05` bits 6:5 use `0x60` below 358 MHz and `0x00` at or above
+  358 MHz. Panasonic, the primary frontend and terrestrial tuning keep their
+  existing input settings. Use `dvb-usb-rtl28xxu` 1.0.8 with this tuner.
+
+- The same Sony DVB-C pairing uses a dedicated filter gain, loop-through,
+  pre-detection and AGC configuration. The tuner measures its internal
+  calibration signal to choose the filter capacitor and code. Each measurement
+  takes six 6-bit ADC samples, drops both extremes and sums the other four.
+  The sweep adds time on the first tune, after reinitialization and when
+  changing profiles or bandwidth. Retuning the same profile reuses the result.
+- If the calibration PLL fails to lock or the sweep finds no usable response,
+  the driver restores the normal registers and runs hardware calibration.
+  An I²C or restore error stops the tune. Panasonic and terrestrial frontends
+  continue to use hardware calibration directly.
+- If both R828D hardware calibration attempts return code 0 or 15, warns and uses
   the narrowest filter for that tune. The next tune tries calibration again.
 - Invalidates cached filter calibration when initializing the tuner, even
   if standby was skipped or failed before resetting the cached mode.
@@ -201,10 +217,10 @@ cxd2841er v1.1.19: CXD2837ER DVB-C/T/T2 frontend, chip ID 0xb1
 - Rounds bulk receive buffers upward to complete 512-byte USB packets. This
   prevents a final packet from overflowing the old 39,480-byte allocation.
 
-### `dvb-usb-rtl28xxu` 1.0.7
+### `dvb-usb-rtl28xxu` 1.0.8
 
 - Enables tuner recovery only for the CXD2837ER and R828D pairing.
-  Load this bridge together with `cxd2841er` 1.1.19 to enable it.
+  Load this bridge together with `cxd2841er` 1.1.20 to enable it.
 
 - Treats an incomplete USB control transfer as `-EIO` rather than accepting it
   as a successful register operation.
@@ -267,8 +283,8 @@ and retries once. It does not repeat the check on that retry. If a repair
 write or its readback fails, the driver invalidates the demodulator state
 so the next tune must reinitialize it.
 
-After three software recoveries finish unlocked on a previously locked
-channel, the next eligible recovery drives GPIO0 high, low and high for
+After three full software recoveries finish unlocked on a previously locked
+channel, the next eligible recovery can drive GPIO0 high, low and high for
 10 ms each. The driver checks for Sony chip ID `0xb1` before reinitializing
 the demodulator and tuner and retrying the frequency. A GPIO or chip ID
 failure stops that attempt. Check `dmesg` for `cxd2841er GPIO0 reset`.
@@ -297,12 +313,19 @@ frontend return value. If a terrestrial or cable tune finishes unlocked,
 the next poll checks for late lock. A transient status read error gets one
 more read after 20 ms. If both reads fail, the driver returns the error
 unless a verified GPIO0 repair allows another tuning attempt.
-If still unlocked after a successful read, the driver resets
-the demodulator and retries the original frequency once. On RTL28xxU
-devices with an R828D, the driver also puts the tuner into standby and
-reinitializes its registers before retuning. This forces fresh filter
-calibration even at the same bandwidth and delivery system. One-shot and
-`NO_WAIT_LOCK` tunes skip this automatic lock recovery.
+If the CXD2837ER and R828D are still unlocked on DVB-C Annex A at the
+requested frequency, the driver first restarts acquisition on the active
+demodulator. It disables TS output, reapplies bandwidth and IF settings,
+issues a software reset and verifies TS output is enabled. It polls up
+to 50 times at 20 ms intervals, adding about one second plus I²C time
+on failure. A lock here preserves the tuner PLL and filter calibration
+and cancels further recovery, including any pending GPIO0 escalation.
+
+If acquisition still fails, the existing full recovery retries the original
+frequency once. On RTL28xxU with an R828D and CXD2837ER this includes tuner
+standby, reinitialization and fresh calibration. A failed carrier correction
+that moved the tuner off frequency goes directly to full recovery.
+One-shot and `NO_WAIT_LOCK` tunes skip automatic lock recovery.
 
 After an unsuccessful reset, the frontend skips automatic resets for the
 last failed frequency and delivery system for 30 seconds. Explicit tuning
@@ -324,12 +347,19 @@ sudo dmesg -w | grep --line-buffered -E 'cxd2841er|r820t'
 ```
 
 Cable timeouts report whether the last poll lacked acquisition or had
-acquisition without transport-stream lock. To capture only rate-limited
+acquisition without transport-stream lock. `reg88` is the raw acquisition
+byte from bank `0x40`. Only bit 0 determines acquisition. TS lock still
+requires bit 5 of register `0x10`. The acquisition restart trace includes
+`reg88_before` and `reg88_last` from the last successful reads.
+To capture only rate-limited
 recovery summaries and tuner results, run the following commands. The
 Sony trace shows the stage, requested frequency, lock status and error.
 `cable_acquired` is -1 when unavailable. The tuner trace reports PLL lock
-and the applied filter code after successful programming. The bridge
-trace shows the original GPIO registers when restoration is needed.
+and the applied filter code after successful programming. `r05_input` shows
+the programmed input bits from the register cache, without an extra I²C read.
+On Sony DVB-C, a `measured` line reports gain, capacitor, filter code and
+ADC sums. A `hardware fallback` line identifies the inconclusive stage.
+The bridge trace shows the original GPIO registers when restoration is needed.
 Read and restore failures and the result of a retune after restoration
 are rate-limited and visible without enabling debug tracing.
 
@@ -498,7 +528,7 @@ headers first, then run:
 make dkms
 ```
 
-This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.5`, registers
+This copies the module sources into `/usr/src/linux-dvb-drivers-fixes-1.2.8`, registers
 the package if needed, and asks DKMS to build and install it. It uses `sudo`
 for system changes. Run the same command after editing the drivers to refresh
 the sources and rebuild the selected kernel's modules. Use
@@ -517,7 +547,7 @@ rebuild and installation of the complete module set. To remove this DKMS
 package from all kernels:
 
 ```sh
-sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.5 --all
+sudo dkms remove -m linux-dvb-drivers-fixes -v 1.2.8 --all
 ```
 
 ## Verify

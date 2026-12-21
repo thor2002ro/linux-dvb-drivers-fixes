@@ -81,6 +81,8 @@ struct r820t_priv {
 	u16				pll;	/* kHz */
 	u32				int_freq;
 	u8				fil_cal_code;
+	u8				fil_cal_cap;
+	bool				sony_cable;
 	bool				imr_done;
 	bool				has_lock;
 	bool				init_done;
@@ -718,11 +720,21 @@ static int r820t_set_pll(struct r820t_priv *priv, enum v4l2_tuner_type type,
 	return rc;
 }
 
+static bool r828d_sony_cable(struct dvb_frontend *fe, u32 delsys)
+{
+	struct r820t_priv *priv = fe->tuner_priv;
+
+	return priv->cfg->rafael_chip == CHIP_R828D &&
+	       priv->cfg->use_diplexer && fe->id == 1 &&
+	       delsys == SYS_DVBC_ANNEX_A;
+}
+
 static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 			     enum v4l2_tuner_type type,
 			     v4l2_std_id std,
 			     u32 delsys)
 {
+	bool sony = priv->sony_cable;
 	int rc;
 	u8 mixer_top, lna_top, cp_cur, div_buf_cur, lna_vth_l, mixer_vth_l;
 	u8 air_cable1_in, cable2_in, pre_dect, lna_discharge, filter_cur;
@@ -778,11 +790,13 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 		filter_cur = 0x40;	/* 10, low */
 		break;
 	case SYS_DVBC_ANNEX_A:
-		mixer_top = 0x24;       /* mixer top:13 , top-1, low-discharge */
-		lna_top = 0xe5;
+		mixer_top = sony ? 0x44 : 0x24;
+		lna_top = sony ? 0xcd : 0xe5;
 		lna_vth_l = 0x62;
 		mixer_vth_l = 0x75;
 		air_cable1_in = 0x60;
+		if (sony && freq >= 358000000)
+			air_cable1_in = 0x00;
 		cable2_in = 0x00;
 		pre_dect = 0x40;
 		lna_discharge = 14;
@@ -836,7 +850,6 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 	if (rc < 0)
 		return rc;
 
-	/* Air-IN only for Astrometa */
 	rc = r820t_write_reg_mask(priv, 0x05, air_cable1_in, 0x60);
 	if (rc < 0)
 		return rc;
@@ -865,8 +878,7 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 
 	tuner_dbg("adjusting LNA parameters\n");
 	if (type != V4L2_TUNER_ANALOG_TV) {
-		/* LNA TOP: lowest */
-		rc = r820t_write_reg_mask(priv, 0x1d, 0, 0x38);
+		rc = r820t_write_reg_mask(priv, 0x1d, sony ? lna_top : 0, 0x38);
 		if (rc < 0)
 			return rc;
 
@@ -875,22 +887,27 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 		if (rc < 0)
 			return rc;
 
-		/* 0: PRE_DECT off */
-		rc = r820t_write_reg_mask(priv, 0x06, 0, 0x40);
+		rc = r820t_write_reg_mask(priv, 0x06, sony ? pre_dect : 0, 0x40);
 		if (rc < 0)
 			return rc;
 
-		/* agc clk 250hz */
-		rc = r820t_write_reg_mask(priv, 0x1a, 0x30, 0x30);
+		rc = r820t_write_reg_mask(priv, 0x1a, sony ? 0 : 0x30, 0x30);
 		if (rc < 0)
 			return rc;
 
+		/* The Sony cable profile keeps LNA TOP fixed during settling. */
+		if (sony) {
+			rc = r820t_write_reg_mask(priv, 0x10, 0, 0x04);
+			if (rc < 0)
+				return rc;
+		}
 		msleep(250);
 
-		/* write LNA TOP = 3 */
-		rc = r820t_write_reg_mask(priv, 0x1d, 0x18, 0x38);
-		if (rc < 0)
-			return rc;
+		if (!sony) {
+			rc = r820t_write_reg_mask(priv, 0x1d, 0x18, 0x38);
+			if (rc < 0)
+				return rc;
+		}
 
 		/*
 		 * write discharge mode
@@ -910,6 +927,8 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 		rc = r820t_write_reg_mask(priv, 0x1a, 0x20, 0x30);
 		if (rc < 0)
 			return rc;
+		if (sony)
+			return r820t_write_reg_mask(priv, 0x10, 0x04, 0x04);
 	} else {
 		/* PRE_DECT off */
 		rc = r820t_write_reg_mask(priv, 0x06, 0, 0x40);
@@ -947,11 +966,113 @@ static int r820t_sysfreq_sel(struct r820t_priv *priv, u32 freq,
 	return 0;
 }
 
+static int r820t_multi_read(struct r820t_priv *priv, u8 mask);
+
+static int r828d_filter_sample(struct r820t_priv *priv, u8 reg, u8 code)
+{
+	int ret = r820t_write_reg_mask(priv, reg, code, 0x0f);
+
+	if (ret)
+		return ret;
+	msleep(10);
+	return r820t_multi_read(priv, 0x3f);
+}
+
+/* Return 1 for an inconclusive sweep and propagate negative I/O errors. */
+static int r828d_measure_filter(struct r820t_priv *priv, unsigned int bw)
+{
+	static const u8 ring_regs[] = {
+		0xa3, 0x12, 0x60, 0xc0, 0x40, 0xef, 0x60, 0x6b, /* 05-0c */
+		0x53, 0x75, 0x70, 0x6c, 0x40, 0x80, 0x00, 0x0f, /* 0d-14 */
+		0x00, 0xc0, 0xb0, 0x79, 0xcc, 0x60, 0x00, 0x56, /* 15-1c */
+		0xa6, 0xca, 0xc3,                               /* 1d-1f */
+	};
+	static const u8 caps[] = { 0, 0x40, 0x60 };
+	/* The 16 MHz crystal drives a 3.2 GHz ring divided by six. */
+	u32 lo = 533333000 + (bw == 6 ? 8660000 : 8750000);
+	const char *stage = "ring PLL";
+	int ret, base, gain, code;
+	unsigned int i;
+
+	ret = r820t_write(priv, 0x05, ring_regs, sizeof(ring_regs));
+	if (ret)
+		return ret;
+	ret = r820t_set_mux(priv, lo);
+	if (ret)
+		return ret;
+	ret = r820t_set_pll(priv, V4L2_TUNER_DIGITAL_TV, lo);
+	if (ret)
+		return ret;
+	if (!priv->has_lock)
+		goto fallback;
+
+	ret = r820t_write_reg(priv, 0x0b, 0x0f);
+	if (ret)
+		return ret;
+	ret = r820t_write_reg(priv, 0x0a, 0xf0);
+	if (ret)
+		return ret;
+	ret = r820t_write_reg_mask(priv, 0x1e, 0, 0x40);
+	if (ret)
+		return ret;
+
+	/* Establish a usable ADC level before measuring the filter roll-off. */
+	stage = "ADC gain";
+	for (gain = 0; gain < 16; gain++) {
+		ret = r828d_filter_sample(priv, 0x0c, gain);
+		if (ret < 0)
+			return ret;
+		if (ret > 160)
+			break;
+	}
+	if (gain == 16)
+		goto fallback;
+
+	stage = "filter capacitor";
+	for (i = 0; i < ARRAY_SIZE(caps); i++) {
+		ret = r820t_write_reg(priv, 0x0b, caps[i]);
+		if (ret)
+			return ret;
+		base = r828d_filter_sample(priv, 0x0a, 0);
+		if (base < 0)
+			return base;
+		ret = r828d_filter_sample(priv, 0x0a, 13);
+		if (ret < 0)
+			return ret;
+		if (base - ret > 32)
+			break;
+	}
+	if (i == ARRAY_SIZE(caps))
+		goto fallback;
+
+	stage = "filter code";
+	base = r828d_filter_sample(priv, 0x0a, 0);
+	if (base < 0)
+		return base;
+	for (code = 1; code < 16; code++) {
+		ret = r828d_filter_sample(priv, 0x0a, code);
+		if (ret < 0)
+			return ret;
+		if (base - ret > 36) {
+			priv->fil_cal_cap = caps[i];
+			priv->fil_cal_code = code - 1;
+			dev_dbg_ratelimited(&priv->i2c_props.adap->dev,
+				"r820t tune R828D measured bw=%u MHz gain=%d cap=0x%02x code=%u ADC=%d/%d\n",
+				bw, gain, caps[i], priv->fil_cal_code, base, ret);
+			return 0;
+		}
+	}
+fallback:
+	dev_dbg_ratelimited(&priv->i2c_props.adap->dev,
+		"r820t tune R828D hardware fallback bw=%u MHz stage=%s\n",
+		bw, stage);
+	return 1;
+}
+
 static int r820t_set_tv_standard(struct r820t_priv *priv,
 				 unsigned bw,
 				 enum v4l2_tuner_type type,
-				 v4l2_std_id std, u32 delsys)
-
+				 v4l2_std_id std, u32 delsys, bool sony)
 {
 	int rc, i;
 	u32 if_khz, filt_cal_lo;
@@ -977,15 +1098,15 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 	} else if (delsys == SYS_DVBC_ANNEX_A) {
 		if_khz = 5070;
 		filt_cal_lo = 73500;
-		filt_gain = 0x10;	/* +3db, 6mhz on */
-		img_r = 0x00;		/* image negative */
-		filt_q = 0x10;		/* r10[4]:low q(1'b1) */
-		hp_cor = 0x0b;		/* 1.7m disable, +0cap, 1.0mhz */
-		ext_enable = 0x40;	/* r30[6]=1 ext enable; r30[5]:1 ext at lna max-1 */
-		loop_through = 0x00;	/* r5[7], lt on */
-		lt_att = 0x00;		/* r31[7], lt att enable */
-		flt_ext_widest = 0x00;	/* r15[7]: flt_ext_wide off */
-		polyfil_cur = 0x60;	/* r25[6:5]:min */
+		filt_gain = sony ? 0x30 : 0x10;
+		img_r = 0x00;
+		filt_q = sony ? 0 : 0x10;
+		hp_cor = sony && bw == 6 ? 0x06 : 0x0b;
+		ext_enable = sony && bw == 6 ? 0 : 0x40;
+		loop_through = sony ? 0x80 : 0;
+		lt_att = sony ? 0x80 : 0;
+		flt_ext_widest = 0;
+		polyfil_cur = 0x60;
 	} else if (delsys == SYS_DVBC_ANNEX_C) {
 		if_khz = 4063;
 		filt_cal_lo = 55000;
@@ -1059,6 +1180,32 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 		}
 	}
 
+	need_calibration = type != priv->type || sony != priv->sony_cable ||
+		(type == V4L2_TUNER_ANALOG_TV && std != priv->std) ||
+		(type == V4L2_TUNER_DIGITAL_TV &&
+		 (delsys != priv->delsys || bw != priv->bw));
+	if (need_calibration) {
+		priv->type = -1;
+		priv->fil_cal_cap = 0xff; /* hardware calibration */
+		if (sony) {
+			int restore;
+
+			rc = r828d_measure_filter(priv, bw);
+			/* Always disconnect the ring before tuning or falling back. */
+			restore = r820t_write(priv, 0x05, r820t_init_array,
+					      sizeof(r820t_init_array));
+			if (restore)
+				priv->init_done = false;
+			if (rc < 0)
+				return rc;
+			if (restore)
+				return restore;
+			need_calibration = rc != 0;
+		}
+	}
+	if (sony && priv->fil_cal_cap != 0xff)
+		hp_cor |= priv->fil_cal_cap;
+
 	/* Initialize the shadow registers */
 	memcpy(priv->regs, r820t_init_array, sizeof(r820t_init_array));
 
@@ -1085,19 +1232,7 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 	}
 	priv->int_freq = if_khz * 1000;
 
-	/* Check if standard changed. If so, filter calibration is needed */
-	if (type != priv->type)
-		need_calibration = true;
-	else if ((type == V4L2_TUNER_ANALOG_TV) && (std != priv->std))
-		need_calibration = true;
-	else if ((type == V4L2_TUNER_DIGITAL_TV) &&
-		 ((delsys != priv->delsys) || bw != priv->bw))
-		need_calibration = true;
-	else
-		need_calibration = false;
-
 	if (need_calibration) {
-		priv->type = -1;
 		tuner_dbg("calibrating the tuner\n");
 		for (i = 0; i < 2; i++) {
 			/* Set filt_cap */
@@ -1204,8 +1339,11 @@ static int r820t_set_tv_standard(struct r820t_priv *priv,
 	/* Store current standard. If it changes, re-calibrate the tuner */
 	/* Retry an inconclusive R828D calibration on the next tune. */
 	priv->delsys = delsys;
-	priv->type = priv->cfg->rafael_chip == CHIP_R828D && !priv->fil_cal_code ?
-		-1 : type;
+	priv->sony_cable = sony;
+	priv->type = type;
+	if (priv->cfg->rafael_chip == CHIP_R828D && !priv->fil_cal_code &&
+	    priv->fil_cal_cap == 0xff)
+		priv->type = -1;
 	priv->std = std;
 	priv->bw = bw;
 
@@ -1320,14 +1458,15 @@ static int generic_set_freq(struct dvb_frontend *fe,
 			    v4l2_std_id std, u32 delsys)
 {
 	struct r820t_priv		*priv = fe->tuner_priv;
-	const char *stage = "standard/filter calibration PLL";
+	bool sony = r828d_sony_cable(fe, delsys);
+	const char *stage = "standard/filter calibration";
 	int				rc;
 	u32				lo_freq;
 
 	tuner_dbg("should set frequency to %d kHz, bw %d MHz\n",
 		  freq / 1000, bw);
 
-	rc = r820t_set_tv_standard(priv, bw, type, std, delsys);
+	rc = r820t_set_tv_standard(priv, bw, type, std, delsys, sony);
 	if (rc < 0)
 		goto err;
 
@@ -1356,8 +1495,9 @@ static int generic_set_freq(struct dvb_frontend *fe,
 		goto err;
 
 	dev_dbg_ratelimited(&priv->i2c_props.adap->dev,
-		"r820t tune addr=0x%02x frequency_hz=%u delsys=%u pll_lock=%d filter_code=%u\n",
-		priv->i2c_props.addr, freq, delsys, priv->has_lock, priv->fil_cal_code);
+		"r820t tune addr=0x%02x frequency_hz=%u delsys=%u pll_lock=%d filter_code=%u r05_input=0x%02x\n",
+		priv->i2c_props.addr, freq, delsys, priv->has_lock, priv->fil_cal_code,
+		r820t_read_cache_reg(priv, 0x05) & 0x60);
 	tuner_dbg("%s: PLL locked on frequency %d Hz, gain=%d\n",
 		  __func__, freq, r820t_read_gain(priv));
 
@@ -1542,7 +1682,7 @@ static int r820t_imr_prepare(struct r820t_priv *priv)
 	return rc;
 }
 
-static int r820t_multi_read(struct r820t_priv *priv)
+static int r820t_multi_read(struct r820t_priv *priv, u8 mask)
 {
 	int rc, i;
 	u16 sum = 0;
@@ -1555,6 +1695,7 @@ static int r820t_multi_read(struct r820t_priv *priv)
 		if (rc < 0)
 			return rc;
 
+		data[1] &= mask;
 		sum += data[1];
 
 		if (data[1] < min)
@@ -1615,7 +1756,7 @@ static int r820t_imr_cross(struct r820t_priv *priv,
 		if (rc < 0)
 			return rc;
 
-		rc = r820t_multi_read(priv);
+		rc = r820t_multi_read(priv, 0xff);
 		if (rc < 0)
 			return rc;
 
@@ -1683,7 +1824,7 @@ static int r820t_compre_step(struct r820t_priv *priv,
 		if (rc < 0)
 			return rc;
 
-		rc = r820t_multi_read(priv);
+		rc = r820t_multi_read(priv, 0xff);
 		if (rc < 0)
 			return rc;
 		tmp.value = rc;
@@ -1728,7 +1869,7 @@ static int r820t_iq_tree(struct r820t_priv *priv,
 		if (rc < 0)
 			return rc;
 
-		rc = r820t_multi_read(priv);
+		rc = r820t_multi_read(priv, 0xff);
 		if (rc < 0)
 			return rc;
 		iq[i].value = rc;
@@ -1836,7 +1977,7 @@ static int r820t_vga_adjust(struct r820t_priv *priv)
 
 		usleep_range(10000, 11000);
 
-		rc = r820t_multi_read(priv);
+		rc = r820t_multi_read(priv, 0xff);
 		if (rc < 0)
 			return rc;
 
@@ -2511,7 +2652,7 @@ err_no_gate:
 }
 EXPORT_SYMBOL_GPL(r820t_attach);
 
-MODULE_VERSION("1.0.6");
+MODULE_VERSION("1.0.8");
 MODULE_DESCRIPTION("Rafael Micro r820t silicon tuner driver");
 MODULE_AUTHOR("Mauro Carvalho Chehab");
 MODULE_LICENSE("GPL v2");

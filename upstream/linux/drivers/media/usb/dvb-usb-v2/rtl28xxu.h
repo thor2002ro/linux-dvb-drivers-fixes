@@ -65,6 +65,7 @@ struct rtl28xxu_dev {
 	char *tuner_name;
 	u8 page; /* integrated demod active register page */
 	struct i2c_adapter *demod_i2c_adapter;
+	struct r820t_config r828d_config;
 	bool rc_active;
 	bool new_i2c_write;
 	struct i2c_client *i2c_client_demod;
